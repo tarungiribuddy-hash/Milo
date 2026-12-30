@@ -163,13 +163,33 @@ class FinanceRepository(
                 newDirection = candidate.direction.name,
                 existingCardLastFour = DuplicateDetector.extractCardLastFour(existing.notes)
                     ?: DuplicateDetector.extractCardLastFour(existing.sourceRawText),
-                newCardLastFour = candidate.cardLastFour
+                newCardLastFour = candidate.cardLastFour,
+                existingSource = existing.source.name,
+                newSource = candidate.source.name
             )
         }
 
         val isDup = checkDuplicates && (duplicateTxn != null || refHashMatchesExisting)
         val dupId = duplicateTxn?.id ?: existingByHash?.duplicateOfTxnId?.takeIf { refHashMatchesExisting }
         val storedRawText = if (redactSensitiveText) redactSensitiveAlertDetails(candidate.rawText) else candidate.rawText
+
+        val matchedAccountId = if (!candidate.cardLastFour.isNullOrBlank()) {
+            database.accountDao().observeAll().firstOrNull()
+                ?.firstOrNull { it.lastFour == candidate.cardLastFour }?.id
+        } else null
+
+        if (isDup && duplicateTxn != null) {
+            val enriched = enrichDuplicateTransaction(
+                existing = duplicateTxn,
+                candidate = candidate,
+                matchedAccountId = matchedAccountId,
+                rawRefId = rawRefId
+            )
+            if (enriched != duplicateTxn) {
+                txnDao.upsert(enriched)
+                WidgetUpdater.refreshAll(appContext)
+            }
+        }
 
         val record = IntakeRecordEntity(
             sourceType = candidate.source,
@@ -187,11 +207,6 @@ class FinanceRepository(
             textHash = textHash
         )
         intakeDao.upsert(record)
-
-        val matchedAccountId = if (!candidate.cardLastFour.isNullOrBlank()) {
-            database.accountDao().observeAll().firstOrNull()
-                ?.firstOrNull { it.lastFour == candidate.cardLastFour }?.id
-        } else null
 
         val savedTxn = if (!isDup && candidate.amountMinorUnits != null) {
             val txn = TransactionEntity(
@@ -262,6 +277,51 @@ class FinanceRepository(
     }
 
     companion object {
+        private fun isWeakCounterparty(name: String): Boolean {
+            val lower = name.trim().lowercase()
+            return lower in setOf("unknown merchant", "unlabeled entry", "untitled entry", "check", "view") ||
+                name.contains("*") ||
+                name.contains("@")
+        }
+
+        fun enrichDuplicateTransaction(
+            existing: TransactionEntity,
+            candidate: ParsedCandidate,
+            matchedAccountId: String?,
+            rawRefId: String?
+        ): TransactionEntity {
+            val betterCounterparty = if (
+                isWeakCounterparty(existing.counterparty) &&
+                !isWeakCounterparty(candidate.counterparty)
+            ) {
+                candidate.counterparty
+            } else {
+                existing.counterparty
+            }
+            val betterAccountId = existing.accountId ?: matchedAccountId
+            val betterNotes = when {
+                candidate.notes.isNullOrBlank() -> existing.notes
+                existing.notes.isNullOrBlank() -> candidate.notes
+                !candidate.cardLastFour.isNullOrBlank() &&
+                    !existing.notes.contains(candidate.cardLastFour) -> "${existing.notes} • Card/Ac XX${candidate.cardLastFour}"
+                else -> existing.notes
+            }
+            val existingBody = DuplicateDetector.extractBodyHash(existing.sourceReference)
+            val existingRef = DuplicateDetector.extractPackedRefHash(existing.sourceReference)
+            val betterSourceRef = if (existingRef == null && !rawRefId.isNullOrBlank() && !existingBody.isNullOrBlank()) {
+                DuplicateDetector.packSourceReference(existingBody, rawRefId)
+            } else {
+                existing.sourceReference
+            }
+            return existing.copy(
+                counterparty = betterCounterparty,
+                accountId = betterAccountId,
+                notes = betterNotes,
+                sourceReference = betterSourceRef,
+                updatedAtMillis = System.currentTimeMillis()
+            )
+        }
+
         /** Neutralizes spreadsheet formula injection (CWE-1236) and applies RFC-4180 quoting. */
         fun escapeCsvCell(raw: String): String {
             val trimmedStart = raw.trimStart()

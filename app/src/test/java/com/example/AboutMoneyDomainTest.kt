@@ -384,4 +384,61 @@ class AboutMoneyDomainTest {
         assertEquals("Food & Dining", p6.category)
         assertEquals("2024-07", MoneyUtils.yearMonthOf(p6.dateMillis!!))
     }
+
+    @Test
+    fun creditAlertVpaSms_and_gpaySentYouNotification_parseAndDeduplicateProperly() {
+        val sms = """
+            Credit Alert!
+            Rs.10.00 credited to HDFC Bank A/c XX6479 on 30-12-26 from VPA *ha95@okaxis (UPI 291501650112)
+        """.trimIndent()
+        val liveSmsTime = java.util.Calendar.getInstance().apply {
+            set(2026, java.util.Calendar.DECEMBER, 30, 20, 50, 10)
+            set(java.util.Calendar.MILLISECOND, 0)
+        }.timeInMillis
+
+        val parsedSms = TransactionParser.parseUpiOrAlertText(
+            rawText = sms,
+            notificationTimestampMillis = liveSmsTime
+        )
+        assertEquals(1000L, parsedSms.amountMinorUnits)
+        assertEquals(TransactionDirection.INFLOW, parsedSms.direction)
+        assertEquals(TransactionStatus.SUCCESS, parsedSms.status)
+        assertEquals("6479", parsedSms.cardLastFour)
+        assertEquals("*ha95@okaxis", parsedSms.counterparty)
+        assertEquals("291501650112", DuplicateDetector.extractReferenceId(sms))
+        assertEquals(liveSmsTime, parsedSms.dateMillis)
+
+        // Google Pay notification without currency symbol and with "tap to check" CTA tail
+        val gpayNoSymbol = "Katta Sirisha sent you 10 — HDFC bank account has been successfully credited tap to check"
+        val liveGpayTime = liveSmsTime - 8_000L
+        val parsedGpay = TransactionParser.parseUpiOrAlertText(
+            rawText = gpayNoSymbol,
+            notificationTimestampMillis = liveGpayTime
+        )
+        assertEquals(1000L, parsedGpay.amountMinorUnits)
+        assertEquals(TransactionDirection.INFLOW, parsedGpay.direction)
+        assertEquals(TransactionStatus.SUCCESS, parsedGpay.status)
+        assertEquals("Katta Sirisha", parsedGpay.counterparty)
+        assertNull(parsedGpay.cardLastFour)
+
+        // Cross-app echo between GPay push (no cardLastFour) and HDFC Bank SMS (cardLastFour 6479) within 3 min
+        assertTrue(
+            DuplicateDetector.isLikelyDuplicate(
+                existingHash = "gpay_hash",
+                existingAmount = parsedGpay.amountMinorUnits!!,
+                existingCounterparty = parsedGpay.counterparty,
+                existingDateMillis = parsedGpay.dateMillis,
+                newHash = "sms_hash",
+                newAmount = parsedSms.amountMinorUnits,
+                newCounterparty = parsedSms.counterparty,
+                newDateMillis = parsedSms.dateMillis,
+                existingDirection = parsedGpay.direction.name,
+                newDirection = parsedSms.direction.name,
+                existingCardLastFour = parsedGpay.cardLastFour,
+                newCardLastFour = parsedSms.cardLastFour,
+                existingSource = "UPI_NOTIFICATION",
+                newSource = "UPI_NOTIFICATION"
+            )
+        )
+    }
 }

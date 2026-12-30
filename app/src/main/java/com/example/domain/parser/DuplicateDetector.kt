@@ -5,6 +5,7 @@ import java.util.Locale
 import kotlin.math.abs
 
 object DuplicateDetector {
+    private const val THREE_MINUTES_MS = 3 * 60 * 1000L
     private const val TEN_MINUTES_MS = 10 * 60 * 1000L
     private const val THIRTY_MINUTES_MS = 30 * 60 * 1000L
 
@@ -21,6 +22,9 @@ object DuplicateDetector {
     )
     private val upiSlashRefRegex = Regex(
         """(?i)upi/([0-9]{8,20})/"""
+    )
+    private val upiParenRefRegex = Regex(
+        """(?i)(?:^|[\s(\[])UPI\s+([0-9]{9,18})\b"""
     )
     private val cardLastFourRegex = Regex(
         """(?i)(?:card|a/c|acct|account)\s*(?:no\.?\s*)?(?:[xX*#]+|ending\s*(?:in\s*)?)\s*(\d{4})\b|(?:xx|x{1,6}|\*{1,4})\s*(\d{4})\b"""
@@ -55,6 +59,8 @@ object DuplicateDetector {
         if (!direct.isNullOrBlank() && direct.any { it.isDigit() }) return direct.uppercase(Locale.US)
         val slash = upiSlashRefRegex.find(raw)?.groupValues?.getOrNull(1)?.trim()
         if (!slash.isNullOrBlank()) return slash.uppercase(Locale.US)
+        val upiSpace = upiParenRefRegex.find(raw)?.groupValues?.getOrNull(1)?.trim()
+        if (!upiSpace.isNullOrBlank()) return upiSpace.uppercase(Locale.US)
         return null
     }
 
@@ -98,7 +104,9 @@ object DuplicateDetector {
         existingDirection: String? = null,
         newDirection: String? = null,
         existingCardLastFour: String? = null,
-        newCardLastFour: String? = null
+        newCardLastFour: String? = null,
+        existingSource: String? = null,
+        newSource: String? = null
     ): Boolean {
         val cleanExistingHash = extractBodyHash(existingHash)
         val cleanNewHash = extractBodyHash(newHash)
@@ -123,6 +131,16 @@ object DuplicateDetector {
             existingCardLastFour == newCardLastFour &&
             timeDiff != null &&
             timeDiff <= TEN_MINUTES_MS
+        ) {
+            return true
+        }
+
+        // UPI app push (no cardLastFour, human name) + Bank SMS (has cardLastFour, masked VPA) within 3 minutes
+        if (existingSource == "UPI_NOTIFICATION" &&
+            newSource == "UPI_NOTIFICATION" &&
+            (existingCardLastFour.isNullOrBlank() != newCardLastFour.isNullOrBlank()) &&
+            timeDiff != null &&
+            timeDiff <= THREE_MINUTES_MS
         ) {
             return true
         }

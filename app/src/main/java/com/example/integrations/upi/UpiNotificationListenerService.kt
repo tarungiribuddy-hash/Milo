@@ -45,14 +45,20 @@ class UpiNotificationListenerService : NotificationListenerService() {
         val bodyText = bigText?.takeIf { it.isNotBlank() }
             ?: extras.getCharSequence(Notification.EXTRA_TEXT)?.toString()
             ?: return
-        // Prefer body text alone when it already contains the full transaction alert; fall back to combined
-        val rawCombined = listOf(title, bodyText).filter { it.isNotBlank() }.joinToString(" — ")
-        val cleanedText = DuplicateDetector.stripCarrierPrefix(
-            if (looksLikeFinancialAlert(bodyText)) bodyText else rawCombined
-        )
+        val pkg = sbn.packageName.orEmpty()
+        val rawCombined = if (title.isNotBlank() && !bodyText.contains(title, ignoreCase = true)) {
+            "$title — $bodyText"
+        } else {
+            bodyText
+        }
+        val preferredText = if (isSmsPackage(pkg) && looksLikeFinancialAlert(bodyText)) {
+            bodyText
+        } else {
+            rawCombined
+        }
+        val cleanedText = DuplicateDetector.stripCarrierPrefix(preferredText)
         if (!looksLikeFinancialAlert(cleanedText)) return
 
-        val pkg = sbn.packageName.orEmpty()
         val bodyHash = DuplicateDetector.hashText(cleanedText)
         val notifKey = "$pkg:$bodyHash"
         if (isRecentlyProcessed(notifKey, sbn.postTime)) return
@@ -90,6 +96,7 @@ class UpiNotificationListenerService : NotificationListenerService() {
         private val financialKeywords = listOf(
             "upi", "debited", "credited", "paid", "spent", "charged", "deducted",
             "withdrawn", "purchase", "purchased", "sent rs", "sent ₹", "sent inr",
+            "sent you", "paid you",
             "received rs", "received ₹", "received inr", "inr", "rs.", "rs ", "₹",
             "refund", "cashback", "reversal", "reversed", "utr", "txn", "transaction",
             "a/c", "acct", "avl limit", "avl bal", "available limit", "available balance",
@@ -138,6 +145,18 @@ class UpiNotificationListenerService : NotificationListenerService() {
             "com.rblbank.",
             "com.fedmobile"
         )
+
+        private val smsPackagePrefixes = listOf(
+            "com.google.android.apps.messaging",
+            "com.samsung.android.messaging",
+            "com.android.mms",
+            "com.oneplus.mms",
+            "com.xiaomi.mms",
+            "com.coloros.mms"
+        )
+
+        fun isSmsPackage(packageName: String): Boolean =
+            smsPackagePrefixes.any { prefix -> packageName.startsWith(prefix, ignoreCase = true) }
 
         fun isTrustedSourcePackage(packageName: String): Boolean {
             if (packageName.isBlank()) return false

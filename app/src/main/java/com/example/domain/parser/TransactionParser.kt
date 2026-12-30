@@ -38,8 +38,20 @@ object TransactionParser {
         """(?i)(?:\.\s*|\s+)(?:if\s+not\s+(?:you|u)\b|not\s+(?:you|u)\?|to\s+report|to\s+block|sms\s+block|call\s*[-:]?\s*1800|call\s+\+?91|dial\s+1800|for\s+(?:any\s+)?(?:help|queries|dispute|other\s+services)|click\s+https?://).*$"""
     )
 
+    private val ctaNoiseRegex = Regex(
+        """(?i)(?:[.\s—–-]+)?\b(?:tap\s+(?:here\s+)?to\s+(?:check|view|open|pay|see|know\s+more)|tap\s+for\s+(?:details|more)|click\s+(?:here\s+)?to\s+(?:check|view|open|know\s+more)|check\s+now|view\s+details)\b.*$"""
+    )
+
     private val bareTxnVerbAmountRegex = Regex(
         """(?i)\b(?:debited|credited)\s+(?:by|for|with)\s+(?:(?:₹|rs\.?|inr|\$|usd|€|eur|£|gbp)\s*)?([0-9][0-9,]*(?:\.[0-9]{1,2})?)\b"""
+    )
+
+    private val bareP2pVerbAmountRegex = Regex(
+        """(?i)\b(?:sent|paid|received|transferred)\s+(?:(?:to|from)\s+)?you\s+(?:(?:₹|rs\.?|inr|\$|usd|€|eur|£|gbp)\s*)?([0-9][0-9,]*(?:\.[0-9]{1,2})?)(?!\s*[-/]\d)\b|\b(?:you\s+)?(?:sent|paid)\s+(?:(?:₹|rs\.?|inr|\$|usd|€|eur|£|gbp)\s*)?([0-9][0-9,]*(?:\.[0-9]{1,2})?)(?!\s*[-/]\d)\s+(?:to|at|for)\b"""
+    )
+
+    private val ownAccountDescriptorRegex = Regex(
+        """(?i)\b(?:a/c|acct|account)\b|\bcard\s+(?:no\.?\s*)?[xX*#]*\d{4}\b|[xX*]{2,}\d{3,4}\b"""
     )
 
     private val nonTxnAmountPrefixRegex = Regex(
@@ -116,8 +128,12 @@ object TransactionParser {
         notificationTimestampMillis: Long? = null
     ): ParsedCandidate {
         val raw = rawText.trim()
-        // Remove security disclaimer footer ("If not you, call 1800... / SMS BLOCK ... to 9215676766")
-        val cleaned = raw.replace(securityFooterRegex, "").trim().ifBlank { raw }
+        // Remove security disclaimer footer & notification CTA tails ("tap to check", "If not you...")
+        val cleaned = raw
+            .replace(securityFooterRegex, "")
+            .replace(ctaNoiseRegex, "")
+            .trim()
+            .ifBlank { raw }
         val lower = cleaned.lowercase(Locale.US)
 
         val (txnAmounts, balanceLabels) = extractAlertAmounts(cleaned)
@@ -126,8 +142,11 @@ object TransactionParser {
         val status = detectStatus(lower)
         val (kind, direction) = detectKindAndDirection(lower, defaultIsOutflow = true)
         val cardLastFour = extractCardLastFour(cleaned)
-        val counterparty = extractAlertCounterparty(cleaned)
-        val explicitDate = extractExplicitDate(lower) ?: notificationTimestampMillis
+        val counterparty = extractAlertCounterparty(cleaned, direction)
+        val explicitDate = mergeExplicitDateWithNotificationTime(
+            explicitDateMillis = extractExplicitDate(lower),
+            notificationTimestampMillis = notificationTimestampMillis
+        )
         val category = inferCategory("$lower ${counterparty.lowercase(Locale.US)}", direction, kind)
 
         val confidence = when {
@@ -184,6 +203,14 @@ object TransactionParser {
             // Fallback for bank SMS formats without currency symbol (e.g. SBI "debited by 6610.62")
             for (match in bareTxnVerbAmountRegex.findAll(cleaned)) {
                 val value = MoneyUtils.parseToMinorUnits(match.groupValues[1]) ?: continue
+                if (!txnAmounts.contains(value)) txnAmounts.add(value)
+            }
+        }
+        if (txnAmounts.isEmpty()) {
+            // Fallback for UPI push alerts without currency symbol (e.g. "Katta Sirisha sent you 10")
+            for (match in bareP2pVerbAmountRegex.findAll(cleaned)) {
+                val rawAmt = match.groupValues.drop(1).firstOrNull { it.isNotBlank() } ?: continue
+                val value = MoneyUtils.parseToMinorUnits(rawAmt) ?: continue
                 if (!txnAmounts.contains(value)) txnAmounts.add(value)
             }
         }
@@ -338,20 +365,25 @@ object TransactionParser {
     private fun detectKindAndDirection(
         lower: String,
         defaultIsOutflow: Boolean
-    ): Pair<TransactionKind, TransactionDirection> = when {
-        lower.contains("cashback") -> TransactionKind.CASHBACK to TransactionDirection.INFLOW
-        lower.contains("refund") -> TransactionKind.REFUND to TransactionDirection.INFLOW
-        lower.contains("reversal") || lower.contains("reversed") -> TransactionKind.REVERSAL to TransactionDirection.INFLOW
-        lower.contains("salary") || lower.contains("payroll") -> TransactionKind.SALARY to TransactionDirection.INFLOW
-        listOf("self transfer", "transferred to own", "own account", "card bill payment").any { lower.contains(it) } ->
-            TransactionKind.TRANSFER to TransactionDirection.TRANSFER
-        listOf("credited", "received", "got paid", "deposited", "income", "earned").any { lower.contains(it) } &&
-            !lower.contains("debited") && !lower.contains("paid from") && !lower.contains("sent from") && !lower.contains("spent") ->
-            TransactionKind.INCOME to TransactionDirection.INFLOW
-        listOf("sent", "paid", "debited", "spent", "bought", "purchased", "charged", "withdrawn", "deducted").any { lower.contains(it) } ->
-            TransactionKind.EXPENSE to TransactionDirection.OUTFLOW
-        defaultIsOutflow -> TransactionKind.EXPENSE to TransactionDirection.OUTFLOW
-        else -> TransactionKind.INCOME to TransactionDirection.INFLOW
+    ): Pair<TransactionKind, TransactionDirection> {
+        val receivedFromPeer = Regex("""\b(?:sent|paid|transferred)\s+(?:to\s+)?you\b""").containsMatchIn(lower)
+        return when {
+            lower.contains("cashback") -> TransactionKind.CASHBACK to TransactionDirection.INFLOW
+            lower.contains("refund") -> TransactionKind.REFUND to TransactionDirection.INFLOW
+            lower.contains("reversal") || lower.contains("reversed") -> TransactionKind.REVERSAL to TransactionDirection.INFLOW
+            lower.contains("salary") || lower.contains("payroll") -> TransactionKind.SALARY to TransactionDirection.INFLOW
+            listOf("self transfer", "transferred to own", "own account", "card bill payment").any { lower.contains(it) } ->
+                TransactionKind.TRANSFER to TransactionDirection.TRANSFER
+            receivedFromPeer ->
+                TransactionKind.INCOME to TransactionDirection.INFLOW
+            listOf("credited", "received", "got paid", "deposited", "income", "earned").any { lower.contains(it) } &&
+                !lower.contains("debited") && !lower.contains("paid from") && !lower.contains("sent from") && !lower.contains("spent") ->
+                TransactionKind.INCOME to TransactionDirection.INFLOW
+            listOf("sent", "paid", "debited", "spent", "bought", "purchased", "charged", "withdrawn", "deducted").any { lower.contains(it) } ->
+                TransactionKind.EXPENSE to TransactionDirection.OUTFLOW
+            defaultIsOutflow -> TransactionKind.EXPENSE to TransactionDirection.OUTFLOW
+            else -> TransactionKind.INCOME to TransactionDirection.INFLOW
+        }
     }
 
     private fun extractVoiceCounterparty(raw: String): String {
@@ -373,17 +405,33 @@ object TransactionParser {
         return "Unlabeled Entry"
     }
 
-    private fun extractAlertCounterparty(cleaned: String): String {
-        // Handle HDFC/ICICI Info: UPI/ref/MERCHANT or VPA merchant@bank patterns first
-        val infoUpiMatch = Regex("""(?i)\binfo\s*[:=-]?\s*UPI/[0-9]+/([A-Za-z0-9 &'.@_-]{2,40})""").find(cleaned)
+    private fun extractAlertCounterparty(
+        cleaned: String,
+        direction: TransactionDirection = TransactionDirection.OUTFLOW
+    ): String {
+        // 1. Handle HDFC/ICICI Info: UPI/ref/MERCHANT
+        val infoUpiMatch = Regex("""(?i)\binfo\s*[:=-]?\s*UPI/[0-9]+/([A-Za-z0-9 &'.@_* -]{2,40})""").find(cleaned)
         if (infoUpiMatch != null) {
             val candidate = sanitizeMerchant(infoUpiMatch.groupValues[1])
             if (candidate != null) return candidate
         }
-        val vpaMatch = Regex("""(?i)\bvpa\s+([A-Za-z0-9._-]+@[A-Za-z0-9]+)""").find(cleaned)
+
+        // 2. Handle P2P UPI push notifications: "Katta Sirisha sent you ₹10 — HDFC bank account..."
+        val peerSenderMatch = Regex(
+            """(?i)^\s*([A-Za-z][A-Za-z0-9 .'-]{1,38}?)\s+(?:sent|paid|transferred)\s+(?:[A-Za-z₹$€£0-9.,\s]*?\s+)?(?:to\s+)?you\b"""
+        ).find(cleaned)
+        if (peerSenderMatch != null) {
+            val candidate = sanitizeMerchant(peerSenderMatch.groupValues[1])
+            if (candidate != null) return candidate
+        }
+
+        // 3. Handle VPA handles including masked ones like "VPA *ha95@okaxis"
+        val vpaMatch = Regex("""(?i)\bvpa\s+([A-Za-z0-9.*_-]+@[A-Za-z0-9]+)""").find(cleaned)
         if (vpaMatch != null) {
-            val candidate = vpaMatch.groupValues[1].substringBefore("@").replace('.', ' ').trim()
-            if (candidate.length >= 2) return candidate.take(36)
+            val fullVpa = vpaMatch.groupValues[1].trim()
+            val handle = fullVpa.substringBefore("@").trim()
+            val candidate = if (handle.contains("*")) fullVpa else handle.replace('.', ' ').trim()
+            if (candidate.length >= 2) return candidate.take(38)
         }
 
         // Remove inline date/time clauses ("on 30-Dec-26", "on date 24Dec26", "on 2024-07-15:22:54:36")
@@ -392,12 +440,17 @@ object TransactionParser {
             .replace(Regex("""(?i)\bon\s+(?:date\s+)?(?:\d{1,2}[-/\s]*$monthToken(?:[-/\s,]*\d{2,4})?|\d{1,2}[-/]\d{1,2}[-/]\d{2,4}|\d{4}[-/]\d{1,2}[-/]\d{1,2}|$monthToken\s+\d{1,2}(?:,?\s+\d{2,4})?|today|yesterday)(?:[:T\s]+\d{1,2}:\d{2}(?::\d{2})?)?\b"""), " ")
             .replace(Regex("""\s+"""), " ")
 
-        val stopLookahead = """(?=\s+(?:on\s+\d|on\s+date|on\s+(?:today|yesterday)|by|via|using|refno|ref|upi\s*ref|from|to|utr|txn|avl|avail|available|bal|updated|new\s+bal|credit\s+limit|limit|info)\b|\s+:\d|[.;\n]|$)"""
-        val prepPatterns = listOf(
-            Regex("""(?i)\b(?:to|at|towards|for)\s+([A-Za-z0-9][A-Za-z0-9 &'.@/_-]{1,42}?)$stopLookahead"""),
-            Regex("""(?i)\bon\s+([A-Za-z0-9][A-Za-z0-9 &'.@/_-]{1,42}?)$stopLookahead"""),
-            Regex("""(?i)\b(?:from|by)\s+([A-Za-z0-9][A-Za-z0-9 &'.@/_-]{1,42}?)$stopLookahead""")
-        )
+        val stopLookahead = """(?=\s+(?:on\s+\d|on\s+date|on\s+(?:today|yesterday)|by|via|using|refno|ref|upi\s*ref|from|to|utr|txn|avl|avail|available|bal|updated|new\s+bal|credit\s+limit|limit|info)\b|\s*\(upi|\s+:\d|[.;\n]|$)"""
+        val toPattern = Regex("""(?i)\b(?:to|at|towards|for)\s+([A-Za-z0-9][A-Za-z0-9 &'.@*/_-]{1,42}?)$stopLookahead""")
+        val onPattern = Regex("""(?i)\bon\s+([A-Za-z0-9][A-Za-z0-9 &'.@*/_-]{1,42}?)$stopLookahead""")
+        val fromPattern = Regex("""(?i)\b(?:from|by)\s+([A-Za-z0-9][A-Za-z0-9 &'.@*/_-]{1,42}?)$stopLookahead""")
+
+        // For INFLOW ("credited to Bank A/c from Sender"), prefer from/by before to/at!
+        val prepPatterns = if (direction == TransactionDirection.INFLOW) {
+            listOf(fromPattern, toPattern, onPattern)
+        } else {
+            listOf(toPattern, onPattern, fromPattern)
+        }
         for (pattern in prepPatterns) {
             for (match in pattern.findAll(withoutDateClauses)) {
                 val rawCand = match.groupValues[1].trim()
@@ -414,9 +467,27 @@ object TransactionParser {
         if (candidate.length < 2) return null
         if (pureDateLikeRegex.matches(candidate)) return null
         if (lower.startsWith("a/c") || lower.startsWith("acct") || lower.startsWith("card ") || lower.startsWith("xx")) return null
-        if (lower in setOf("upi", "neft", "imps", "rtgs", "card", "bank", "account", "your", "rs", "inr")) return null
+        if (ownAccountDescriptorRegex.containsMatchIn(candidate)) return null
+        if (lower in setOf(
+                "upi", "neft", "imps", "rtgs", "card", "bank", "account", "your", "you",
+                "dear", "customer", "user", "rs", "inr", "check", "view", "details", "balance", "here"
+            )
+        ) return null
         if (candidate.matches(Regex("""^[xX*#0-9\s/-]+$"""))) return null
         return candidate.take(38)
+    }
+
+    private fun mergeExplicitDateWithNotificationTime(
+        explicitDateMillis: Long?,
+        notificationTimestampMillis: Long?
+    ): Long? {
+        if (explicitDateMillis == null) return notificationTimestampMillis
+        if (notificationTimestampMillis == null) return explicitDateMillis
+        val expCal = Calendar.getInstance().apply { timeInMillis = explicitDateMillis }
+        val notifCal = Calendar.getInstance().apply { timeInMillis = notificationTimestampMillis }
+        val sameDay = expCal.get(Calendar.YEAR) == notifCal.get(Calendar.YEAR) &&
+            expCal.get(Calendar.DAY_OF_YEAR) == notifCal.get(Calendar.DAY_OF_YEAR)
+        return if (sameDay) notificationTimestampMillis else explicitDateMillis
     }
 
     private fun extractReceiptMerchant(lines: List<String>): String {
