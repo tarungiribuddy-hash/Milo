@@ -1,0 +1,387 @@
+package com.example
+
+import com.example.data.local.TransactionEntity
+import com.example.domain.calc.FinanceCalculator
+import com.example.domain.model.TransactionDirection
+import com.example.domain.model.TransactionKind
+import com.example.domain.model.TransactionStatus
+import com.example.domain.money.MoneyUtils
+import com.example.domain.parser.DuplicateDetector
+import com.example.domain.parser.TransactionParser
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+class AboutMoneyDomainTest {
+
+    @Test
+    fun voiceParser_sampleCoffee_leavesDateNull() {
+        val parsed = TransactionParser.parseVoice("200 on coffee")
+        assertEquals(20000L, parsed.amountMinorUnits)
+        assertEquals("Coffee", parsed.counterparty)
+        assertEquals(TransactionDirection.OUTFLOW, parsed.direction)
+        assertEquals("Coffee & Cafes", parsed.category)
+        assertNull("Voice parser must never fabricate an unstated date", parsed.dateMillis)
+    }
+
+    @Test
+    fun voiceParser_explicitToday_populatesDate() {
+        val parsed = TransactionParser.parseVoice("spent 450 on groceries today")
+        assertEquals(45000L, parsed.amountMinorUnits)
+        assertEquals("Groceries", parsed.category)
+        assertNotNull(parsed.dateMillis)
+    }
+
+    @Test
+    fun upiParser_sentAndFailedStatus() {
+        val ok = TransactionParser.parseUpiOrAlertText("Paid Rs 450.50 to Swiggy via UPI. Payment successful.")
+        assertEquals(45050L, ok.amountMinorUnits)
+        assertEquals(TransactionStatus.SUCCESS, ok.status)
+        assertEquals(TransactionDirection.OUTFLOW, ok.direction)
+
+        val fail = TransactionParser.parseUpiOrAlertText("Payment failed for Rs 999 to Amazon")
+        assertEquals(99900L, fail.amountMinorUnits)
+        assertEquals(TransactionStatus.FAILED, fail.status)
+    }
+
+    @Test
+    fun bankCardSms_iciciAmazonPay_parsesExactAmountMerchantDateCardAndIgnoresLimit() {
+        val sms = "INR 504.00 spent using ICICI Bank Card XX2006 on 30-Dec-26 on AMAZON PAY IN E. Avl Limit: INR 1,05,901.00. If not you, call 1800 2662/SMS BLOCK 2006 to 9215676766."
+        val parsed = TransactionParser.parseUpiOrAlertText(sms)
+        assertEquals(50400L, parsed.amountMinorUnits)
+        assertEquals(listOf(50400L), parsed.candidateAmountsMinorUnits)
+        assertEquals("AMAZON PAY IN E", parsed.counterparty)
+        assertEquals("2006", parsed.cardLastFour)
+        assertEquals(TransactionDirection.OUTFLOW, parsed.direction)
+        assertEquals(TransactionStatus.SUCCESS, parsed.status)
+        assertEquals("Shopping", parsed.category)
+        assertEquals(com.example.domain.model.ParseConfidence.HIGH, parsed.confidence)
+        assertNotNull(parsed.dateMillis)
+        assertEquals("2026-12", MoneyUtils.yearMonthOf(parsed.dateMillis!!))
+    }
+
+    @Test
+    fun bankCardSms_balanceFirstAndHdfcUpiInfo_handlesCorrectly() {
+        val balFirst = "Avl Bal: INR 45,000.00. INR 1,250.00 debited from A/c XX4321 on 05/12/2026. Info: UPI/612345678/BLUE TOKAI. If not you, call 18001234."
+        val parsedBal = TransactionParser.parseUpiOrAlertText(balFirst)
+        assertEquals(125000L, parsedBal.amountMinorUnits)
+        assertEquals("BLUE TOKAI", parsedBal.counterparty)
+        assertEquals("4321", parsedBal.cardLastFour)
+        assertEquals(TransactionDirection.OUTFLOW, parsedBal.direction)
+        assertEquals("Coffee & Cafes", parsedBal.category)
+
+        val credited = "Your A/c XX9876 is credited with Rs. 15,000.00 on 28-Dec-26 by ACME CORP. Avl Bal Rs. 55,000.00."
+        val parsedCr = TransactionParser.parseUpiOrAlertText(credited)
+        assertEquals(1500000L, parsedCr.amountMinorUnits)
+        assertEquals("ACME CORP", parsedCr.counterparty)
+        assertEquals("9876", parsedCr.cardLastFour)
+        assertEquals(TransactionDirection.INFLOW, parsedCr.direction)
+        assertEquals(TransactionStatus.SUCCESS, parsedCr.status)
+    }
+
+    @Test
+    fun listenerFilter_rejectsOtpAndCollectRequests_acceptsCardSpend() {
+        val otp = "482910 is your OTP for INR 504.00 transaction on ICICI Card XX2006. Do not share."
+        assertFalse(com.example.integrations.upi.UpiNotificationListenerService.looksLikeFinancialAlert(otp))
+
+        val collect = "Rahul has requested money of Rs 500 on UPI. Approve collect request."
+        assertFalse(com.example.integrations.upi.UpiNotificationListenerService.looksLikeFinancialAlert(collect))
+
+        val card = "INR 504.00 spent using ICICI Bank Card XX2006 on 30-Dec-26 on AMAZON PAY IN E. Avl Limit: INR 1,05,901.00."
+        assertTrue(com.example.integrations.upi.UpiNotificationListenerService.looksLikeFinancialAlert(card))
+    }
+
+    @Test
+    fun receiptOcr_prefersGrandTotalOverSubtotalAndTax() {
+        val receipt = """
+            Blue Tokai Coffee
+            Subtotal 400.00
+            CGST 36.00
+            SGST 36.00
+            Grand Total 472.00
+        """.trimIndent()
+        val parsed = TransactionParser.parseReceiptOcr(receipt)
+        assertEquals(47200L, parsed.amountMinorUnits)
+        assertEquals("Blue Tokai Coffee", parsed.counterparty)
+        assertTrue(parsed.candidateAmountsMinorUnits.contains(40000L))
+        assertEquals("Total Payable", parsed.amountLabels[47200L])
+    }
+
+    @Test
+    fun accountingRules_excludeFailedDraftsAndSeparateRefundsCashbackTransfers() {
+        val txns = listOf(
+            TransactionEntity(counterparty = "Employer", amountMinorUnits = 5000000L, direction = TransactionDirection.INFLOW, kind = TransactionKind.SALARY, category = "Salary", status = TransactionStatus.SUCCESS),
+            TransactionEntity(counterparty = "Grocer", amountMinorUnits = 200000L, direction = TransactionDirection.OUTFLOW, kind = TransactionKind.EXPENSE, category = "Groceries", status = TransactionStatus.SUCCESS),
+            TransactionEntity(counterparty = "Bad Pay", amountMinorUnits = 90000L, direction = TransactionDirection.OUTFLOW, kind = TransactionKind.PAYMENT, category = "Shopping", status = TransactionStatus.FAILED),
+            TransactionEntity(counterparty = "Draft Alert", amountMinorUnits = 10000L, direction = TransactionDirection.OUTFLOW, kind = TransactionKind.EXPENSE, category = "Food & Dining", isDraft = true),
+            TransactionEntity(counterparty = "Store Refund", amountMinorUnits = 50000L, direction = TransactionDirection.INFLOW, kind = TransactionKind.REFUND, category = "Refund", status = TransactionStatus.SUCCESS),
+            TransactionEntity(counterparty = "Card CB", amountMinorUnits = 10000L, direction = TransactionDirection.INFLOW, kind = TransactionKind.CASHBACK, category = "Cashback", status = TransactionStatus.SUCCESS),
+            TransactionEntity(counterparty = "Own Bank", amountMinorUnits = 1000000L, direction = TransactionDirection.TRANSFER, kind = TransactionKind.TRANSFER, category = "Self Transfer", status = TransactionStatus.SUCCESS)
+        )
+        val s = FinanceCalculator.summarize(txns, yearMonthFilter = null)
+        assertEquals(5000000L, s.incomeMinorUnits)
+        assertEquals(10000L, s.cashbackMinorUnits)
+        assertEquals(50000L, s.refundsMinorUnits)
+        assertEquals(150000L, s.netOutflowMinorUnits) // 2000 - 500 refund
+        assertEquals(1000000L, s.transfersMinorUnits)
+        assertEquals(1, s.failedExcludedCount)
+        assertEquals(1, s.draftExcludedCount)
+    }
+
+    @Test
+    fun equalSplit_distributesRemainderExactly() {
+        val shares = FinanceCalculator.computeEqualSplit(10000L, 3)
+        assertEquals(listOf(3334L, 3333L, 3333L), shares)
+        assertEquals(10000L, shares.sum())
+    }
+
+    @Test
+    fun duplicateDetector_catchesMatchingHashAndWindow() {
+        val h1 = DuplicateDetector.hashText("Paid Rs 200 to Cafe")
+        val h2 = DuplicateDetector.hashText("  paid   rs 200 to cafe ")
+        assertEquals(h1, h2)
+        assertTrue(
+            DuplicateDetector.isLikelyDuplicate(
+                existingHash = null,
+                existingAmount = 20000L,
+                existingCounterparty = "Swiggy Instamart",
+                existingDateMillis = 1_000_000L,
+                newHash = "different",
+                newAmount = 20000L,
+                newCounterparty = "Swiggy",
+                newDateMillis = 1_120_000L
+            )
+        )
+        assertFalse(
+            DuplicateDetector.isLikelyDuplicate(
+                existingHash = null,
+                existingAmount = 20000L,
+                existingCounterparty = "Swiggy",
+                existingDateMillis = 1_000_000L,
+                newHash = "different",
+                newAmount = 20000L,
+                newCounterparty = "Swiggy",
+                newDateMillis = 3_500_000L // >30 min apart
+            )
+        )
+    }
+
+    @Test
+    fun duplicateDetector_stripsCarrierPrefixesMatchesRefIdAndCardEcho() {
+        val hPlain = DuplicateDetector.hashText("INR 504.00 spent using ICICI Bank Card XX2006 on AMAZON PAY IN E.")
+        val hWrappedCount = DuplicateDetector.hashText("2 new messages — INR 504.00 spent using ICICI Bank Card XX2006 on AMAZON PAY IN E.")
+        val hWrappedSender = DuplicateDetector.hashText("VM-ICICIB — INR 504.00 spent using ICICI Bank Card XX2006 on AMAZON PAY IN E.")
+        assertEquals(hPlain, hWrappedCount)
+        assertEquals(hPlain, hWrappedSender)
+
+        val ref1 = DuplicateDetector.extractReferenceId("Paid Rs 500 to Cafe. UPI Ref No: 412345678901.")
+        val ref2 = DuplicateDetector.extractReferenceId("Debited Rs 500. Info: UPI/412345678901/CAFE")
+        assertEquals("412345678901", ref1)
+        assertEquals("412345678901", ref2)
+        val packed1 = DuplicateDetector.packSourceReference("hashA", ref1)
+        val packed2 = DuplicateDetector.packSourceReference("hashB", ref2)
+        assertTrue(
+            DuplicateDetector.isLikelyDuplicate(
+                existingHash = packed1,
+                existingAmount = 50000L,
+                existingCounterparty = "Cafe A",
+                existingDateMillis = 1_000_000L,
+                newHash = packed2,
+                newAmount = 50000L,
+                newCounterparty = "Different Label",
+                newDateMillis = 9_000_000L
+            )
+        )
+
+        // Same card last 4 + exact amount + same direction within 10 min deduplicates SMS + bank push echo
+        assertTrue(
+            DuplicateDetector.isLikelyDuplicate(
+                existingHash = "hash1",
+                existingAmount = 50400L,
+                existingCounterparty = "AMAZON PAY IN E",
+                existingDateMillis = 1_000_000L,
+                newHash = "hash2",
+                newAmount = 50400L,
+                newCounterparty = "Amazon India",
+                newDateMillis = 1_400_000L,
+                existingDirection = "OUTFLOW",
+                newDirection = "OUTFLOW",
+                existingCardLastFour = "2006",
+                newCardLastFour = "2006"
+            )
+        )
+    }
+
+    @Test
+    fun moneyUtils_indianGroupingAndDecimalSafety() {
+        assertEquals(12345675L, MoneyUtils.parseToMinorUnits("₹1,23,456.75"))
+        assertEquals("₹1,23,456.75", MoneyUtils.format(12345675L, "INR"))
+        assertEquals("₹200", MoneyUtils.format(20000L, "INR"))
+    }
+
+    @Test
+    fun csvEscape_neutralizesFormulaInjection() {
+        assertEquals("\"'=cmd|' /C calc'!A0\"", com.example.data.repository.FinanceRepository.escapeCsvCell("=cmd|' /C calc'!A0"))
+        assertEquals("\"'+SUM(A1:A2)\"", com.example.data.repository.FinanceRepository.escapeCsvCell("+SUM(A1:A2)"))
+        assertEquals("\"'@IMPORTXML\"", com.example.data.repository.FinanceRepository.escapeCsvCell("@IMPORTXML"))
+        assertEquals("\"Coffee \"\"Large\"\"\"", com.example.data.repository.FinanceRepository.escapeCsvCell("Coffee \"Large\""))
+    }
+
+    @Test
+    fun redactSensitiveAlertDetails_masksLimitsAndLongIds() {
+        val raw = "INR 504.00 spent using ICICI Bank Card XX2006 on AMAZON. Avl Limit: INR 1,05,901.00. SMS BLOCK 2006 to 9215676766."
+        val redacted = com.example.data.repository.FinanceRepository.redactSensitiveAlertDetails(raw)
+        assertFalse(redacted.contains("1,05,901.00"))
+        assertFalse(redacted.contains("9215676766"))
+        assertTrue(redacted.contains("[REDACTED]"))
+        assertTrue(redacted.contains("504.00"))
+    }
+
+    @Test
+    fun trustedPackageFilter_blocksChatAppsAndAllowsSmsAndBanks() {
+        assertFalse(com.example.integrations.upi.UpiNotificationListenerService.isTrustedSourcePackage("com.whatsapp"))
+        assertFalse(com.example.integrations.upi.UpiNotificationListenerService.isTrustedSourcePackage("org.telegram.messenger"))
+        assertTrue(com.example.integrations.upi.UpiNotificationListenerService.isTrustedSourcePackage("com.google.android.apps.messaging"))
+        assertTrue(com.example.integrations.upi.UpiNotificationListenerService.isTrustedSourcePackage("com.icicibank.mobileapp"))
+        assertTrue(com.example.integrations.upi.UpiNotificationListenerService.isTrustedSourcePackage("com.google.android.apps.nbu.paisa.user"))
+    }
+
+    @Test
+    fun accountingRules_excludeMixedCurrencyEntries() {
+        val txns = listOf(
+            TransactionEntity(counterparty = "Local Cafe", amountMinorUnits = 20000L, currency = "INR", direction = TransactionDirection.OUTFLOW, kind = TransactionKind.EXPENSE, category = "Coffee & Cafes"),
+            TransactionEntity(counterparty = "US SaaS", amountMinorUnits = 1500L, currency = "USD", direction = TransactionDirection.OUTFLOW, kind = TransactionKind.EXPENSE, category = "Subscriptions")
+        )
+        val summary = FinanceCalculator.summarize(txns, yearMonthFilter = null, activeCurrency = "INR")
+        assertEquals(20000L, summary.netOutflowMinorUnits)
+        assertEquals(1, summary.otherCurrencyExcludedCount)
+    }
+
+    @Test
+    fun financeCalculator_summarizeRange_handlesWeekAndYearBounds() {
+        val cal = java.util.Calendar.getInstance()
+        cal.set(2026, java.util.Calendar.DECEMBER, 30, 12, 0, 0)
+        cal.set(java.util.Calendar.MILLISECOND, 0)
+        val dec30 = cal.timeInMillis
+
+        cal.set(2026, java.util.Calendar.DECEMBER, 1, 12, 0, 0)
+        val dec1 = cal.timeInMillis
+
+        cal.set(2025, java.util.Calendar.DECEMBER, 31, 12, 0, 0)
+        val prevYear = cal.timeInMillis
+
+        val txns = listOf(
+            TransactionEntity(counterparty = "Amazon", amountMinorUnits = 50400L, currency = "INR", transactionDateMillis = dec30, direction = TransactionDirection.OUTFLOW, kind = TransactionKind.EXPENSE, category = "Shopping"),
+            TransactionEntity(counterparty = "Grocer", amountMinorUnits = 100000L, currency = "INR", transactionDateMillis = dec1, direction = TransactionDirection.OUTFLOW, kind = TransactionKind.EXPENSE, category = "Groceries"),
+            TransactionEntity(counterparty = "Old Trip", amountMinorUnits = 250000L, currency = "INR", transactionDateMillis = prevYear, direction = TransactionDirection.OUTFLOW, kind = TransactionKind.EXPENSE, category = "Travel")
+        )
+
+        val (wStart, wEnd) = com.example.integrations.notifications.ReportNotificationHelper.weekBoundsMillis(dec30)
+        val weekSummary = FinanceCalculator.summarizeRange(txns, wStart, wEnd, activeCurrency = "INR")
+        assertEquals(50400L, weekSummary.netOutflowMinorUnits)
+
+        val (yStart, yEnd) = com.example.integrations.notifications.ReportNotificationHelper.yearBoundsMillis(dec30)
+        val yearSummary = FinanceCalculator.summarizeRange(txns, yStart, yEnd, activeCurrency = "INR")
+        assertEquals(150400L, yearSummary.netOutflowMinorUnits)
+    }
+
+    @Test
+    fun reportScheduler_computesFutureSundayMonthEndAndYearEndTriggers() {
+        val cal = java.util.Calendar.getInstance()
+        cal.set(2026, java.util.Calendar.DECEMBER, 30, 10, 0, 0)
+        cal.set(java.util.Calendar.MILLISECOND, 0)
+        val now = cal.timeInMillis
+
+        val nextWeek = com.example.integrations.notifications.ReportNotificationHelper.nextTriggerMillis(
+            com.example.integrations.notifications.ReportPeriod.WEEK, now
+        )
+        val nextMonth = com.example.integrations.notifications.ReportNotificationHelper.nextTriggerMillis(
+            com.example.integrations.notifications.ReportPeriod.MONTH, now
+        )
+        val nextYear = com.example.integrations.notifications.ReportNotificationHelper.nextTriggerMillis(
+            com.example.integrations.notifications.ReportPeriod.YEAR, now
+        )
+
+        assertTrue(nextWeek > now)
+        assertTrue(nextMonth > now)
+        assertTrue(nextYear > now)
+
+        val monthCal = java.util.Calendar.getInstance().apply { timeInMillis = nextMonth }
+        assertEquals(31, monthCal.get(java.util.Calendar.DAY_OF_MONTH))
+        assertEquals(java.util.Calendar.DECEMBER, monthCal.get(java.util.Calendar.MONTH))
+
+        val weekCal = java.util.Calendar.getInstance().apply { timeInMillis = nextWeek }
+        assertEquals(java.util.Calendar.SUNDAY, weekCal.get(java.util.Calendar.DAY_OF_WEEK))
+    }
+
+    @Test
+    fun realScreenshotSms_allFormatsParseAndFilterCorrectly() {
+        // 1. HDFC Bank A/C *6479 UPI (Zepto)
+        val hdfcUpi = """
+            Sent Rs.117.00
+            From HDFC Bank A/C *6479
+            To Zepto
+            On 24/12/26
+            Ref 672410233597
+            Not You?
+            Call 18002586161/SMS BLOCK UPI to 7308080808
+        """.trimIndent()
+        val p1 = TransactionParser.parseUpiOrAlertText(hdfcUpi)
+        assertEquals(11700L, p1.amountMinorUnits)
+        assertEquals("Zepto", p1.counterparty)
+        assertEquals("6479", p1.cardLastFour)
+        assertEquals("Groceries", p1.category)
+        assertEquals("672410233597", DuplicateDetector.extractReferenceId(hdfcUpi))
+        assertEquals("2026-12", MoneyUtils.yearMonthOf(p1.dateMillis!!))
+
+        // 2. HDFC Bank A/C *6479 multiline name
+        val hdfcMulti = """
+            Sent Rs.15.00
+            From HDFC Bank A/C *6479
+            To MR SARAVANAMOORTHY
+            MUNIRA
+            On 25/12/26
+            Ref 008897533028
+            Not You?
+            Call 18002586161/SMS BLOCK UPI to 7308080808
+        """.trimIndent()
+        val p2 = TransactionParser.parseUpiOrAlertText(hdfcMulti)
+        assertEquals(1500L, p2.amountMinorUnits)
+        assertEquals("6479", p2.cardLastFour)
+        assertEquals("MR SARAVANAMOORTHY MUNIRA", p2.counterparty)
+
+        // 3. ICICI Bank Card XX2006
+        val icici = "INR 733.00 spent using ICICI Bank Card XX2006 on 25-Dec-26 on AMAZON PAY IN E. Avl Limit: INR 1,06,405.00. If not you, call 1800 2662/SMS BLOCK 2006 to 9215676766."
+        val p3 = TransactionParser.parseUpiOrAlertText(icici)
+        assertEquals(73300L, p3.amountMinorUnits)
+        assertEquals("2006", p3.cardLastFour)
+        assertEquals("AMAZON PAY IN E", p3.counterparty)
+        assertEquals("Shopping", p3.category)
+
+        // 4. SBI UPI A/C X2414 (no currency symbol + compact date 24Dec26 + Refno)
+        val sbi = "Dear UPI user A/C X2414 debited by 6610.62 on date 24Dec26 trf to Agodacom Refno 008882553246 If not u? call-1800111109 for other services-18001234-SBI"
+        val p4 = TransactionParser.parseUpiOrAlertText(sbi)
+        assertEquals(661062L, p4.amountMinorUnits)
+        assertEquals("2414", p4.cardLastFour)
+        assertEquals("Agodacom", p4.counterparty)
+        assertEquals("Travel", p4.category)
+        assertEquals("008882553246", DuplicateDetector.extractReferenceId(sbi))
+        assertEquals("2026-12", MoneyUtils.yearMonthOf(p4.dateMillis!!))
+
+        // 5. SBI UPI-Mandate cancelled must be rejected
+        val mandateCancelled = "Your UPI-Mandate is successfully cancelled towards AWS India for 15000.00 from A/c No.XXXXXX2414. UMN:d3e6701c41ae44d9b7dad486be76d01f@axisb -SBI"
+        assertFalse(com.example.integrations.upi.UpiNotificationListenerService.looksLikeFinancialAlert(mandateCancelled))
+
+        // 6. HDFC Bank Card x3386 (single x + timestamp + .Not U?)
+        val hdfcCard = "Rs.1233 spent on HDFC Bank Card x3386 at CALIFORNIA BURRITO on 2024-07-15:22:54:36.Not U? To Block & Reissue Call 18002586161/SMS BLOCK CC 3386 to 7308080808"
+        val p6 = TransactionParser.parseUpiOrAlertText(hdfcCard)
+        assertEquals(123300L, p6.amountMinorUnits)
+        assertEquals("3386", p6.cardLastFour)
+        assertEquals("CALIFORNIA BURRITO", p6.counterparty)
+        assertEquals("Food & Dining", p6.category)
+        assertEquals("2024-07", MoneyUtils.yearMonthOf(p6.dateMillis!!))
+    }
+}

@@ -1,0 +1,529 @@
+package com.example.domain.parser
+
+import com.example.domain.model.ParseConfidence
+import com.example.domain.model.ParsedCandidate
+import com.example.domain.model.TransactionDirection
+import com.example.domain.model.TransactionKind
+import com.example.domain.model.TransactionSource
+import com.example.domain.model.TransactionStatus
+import com.example.domain.money.MoneyUtils
+import java.text.SimpleDateFormat
+import java.util.Calendar
+import java.util.Locale
+
+/**
+ * Defensive local transaction parser for UPI notifications, Indian/global bank card SMS alerts,
+ * receipts/OCR, PDF text, and voice utterances.
+ *
+ * Key guarantees:
+ * - Strips trailing bank security disclaimers ("If not you, call 1800... / SMS BLOCK ... to ...")
+ *   before extracting merchant names or amounts.
+ * - Excludes balance / limit / due amounts (e.g., "Avl Limit: INR 1,05,901.00", "Avl Bal: Rs 45,000")
+ *   from the primary transaction amount candidates.
+ * - Parses bank SMS dates (30-Dec-26, 30/12/2026, 2026-12-30, Dec 30 2026) and never fabricates
+ *   unstated dates (returns dateMillis = null when absent).
+ * - Handles stacked "on <date> on <merchant>" phrasing used by ICICI / HDFC / Axis / SBI card alerts.
+ */
+object TransactionParser {
+
+    private val currencyAmountRegex = Regex(
+        """(?i)(?:₹|rs\.?|inr|\$|usd|€|eur|£|gbp)\s*([0-9][0-9,]*(?:\.[0-9]{1,2})?)"""
+    )
+    private val trailingCurrencyRegex = Regex(
+        """(?i)([0-9][0-9,]*(?:\.[0-9]{1,2})?)\s*(?:₹|rs\.?|inr|rupees|bucks|dollars|usd|eur|gbp)\b"""
+    )
+    private val bareAmountRegex = Regex("""\b([0-9]{1,3}(?:,[0-9]{2,3})+(?:\.[0-9]{1,2})?|[0-9]+(?:\.[0-9]{1,2})?)\b""")
+
+    private val securityFooterRegex = Regex(
+        """(?i)(?:\.\s*|\s+)(?:if\s+not\s+(?:you|u)\b|not\s+(?:you|u)\?|to\s+report|to\s+block|sms\s+block|call\s*[-:]?\s*1800|call\s+\+?91|dial\s+1800|for\s+(?:any\s+)?(?:help|queries|dispute|other\s+services)|click\s+https?://).*$"""
+    )
+
+    private val bareTxnVerbAmountRegex = Regex(
+        """(?i)\b(?:debited|credited)\s+(?:by|for|with)\s+(?:(?:₹|rs\.?|inr|\$|usd|€|eur|£|gbp)\s*)?([0-9][0-9,]*(?:\.[0-9]{1,2})?)\b"""
+    )
+
+    private val nonTxnAmountPrefixRegex = Regex(
+        """(?i)(?:avl\.?\s*(?:lmt|limit|bal|balance)|available\s*(?:credit\s*)?(?:lmt|limit|bal|balance)|updated\s*(?:bal|balance)|new\s*(?:bal|balance)|closing\s*bal(?:ance)?|clear\s*bal(?:ance)?|a/c\s*bal(?:ance)?|total\s*(?:bal|balance|due|limit|amt\s*due)|credit\s*limit|min(?:imum)?\s*(?:amt\s*)?due|outstanding\s*(?:bal|balance|amt)?|bal(?:ance)?|lmt|limit)\s*[:=-]?\s*$"""
+    )
+
+    private val cardOrAccountLastFourRegex = Regex(
+        """(?i)(?:card|a/c|acct|account)\s*(?:no\.?\s*|number\s*|ending\s*(?:with|in)?\s*)?(?:[xX*#]+|ending\s+)?([0-9]{4})\b"""
+    )
+
+    private val monthToken = "(?:jan|feb|mar|apr|may|jun|jul|aug|sep|sept|oct|nov|dec)[a-z]*"
+    private val pureDateLikeRegex = Regex(
+        """(?i)^(?:\d{1,2}[-/\s]+$monthToken(?:[-/\s,]+\d{2,4})?|\d{1,2}[-/]\d{1,2}[-/]\d{2,4}|\d{4}[-/]\d{1,2}[-/]\d{1,2}|$monthToken\s+\d{1,2}(?:,?\s+\d{2,4})?|today|yesterday)$"""
+    )
+
+    private val categoryKeywords: List<Pair<String, List<String>>> = listOf(
+        "Coffee & Cafes" to listOf("coffee", "cafe", "starbucks", "blue tokai", "chai", "tea", "latte"),
+        "Food & Dining" to listOf("swiggy", "zomato", "restaurant", "dinner", "lunch", "breakfast", "pizza", "burger", "burrito", "food", "eat", "biryani", "domino", "kfc", "mcdonald"),
+        "Groceries" to listOf("blinkit", "zepto", "instamart", "bigbasket", "grocery", "groceries", "supermarket", "dmart", "mart", "milk", "veggies", "reliance fresh"),
+        "Transport" to listOf("uber", "ola", "rapido", "metro", "cab", "auto", "taxi", "ride", "bus", "train", "fastag"),
+        "Fuel" to listOf("petrol", "diesel", "fuel", "hpcl", "bpcl", "iocl", "shell", "gas station", "indian oil"),
+        "Shopping" to listOf("amazon", "flipkart", "myntra", "ajio", "meesho", "nykaa", "mall", "store", "shopping", "shoes", "clothes", "zudio", "uniqlo"),
+        "Bills & Utilities" to listOf("electricity", "water bill", "broadband", "wifi", "airtel", "jio", "vi ", "recharge", "bill", "gas bill", "postpaid", "bescom", "tata power"),
+        "Rent" to listOf("rent", "landlord", "lease", "nobroker"),
+        "Subscriptions" to listOf("netflix", "spotify", "prime", "youtube", "hotstar", "icloud", "subscription", "apple.com/bill", "google play"),
+        "Health" to listOf("pharmacy", "apollo", "medplus", "1mg", "doctor", "hospital", "clinic", "medicine", "health", "gym", "cult"),
+        "Travel" to listOf("flight", "indigo", "air india", "hotel", "airbnb", "makemytrip", "irctc", "trip", "booking", "agoda", "goibibo", "cleartrip"),
+        "Entertainment" to listOf("movie", "bookmyshow", "pvr", "inox", "concert", "game", "steam", "district"),
+        "Salary" to listOf("salary", "payroll", "stipend"),
+        "Cashback" to listOf("cashback", "reward"),
+        "Refund" to listOf("refund", "reversal", "reversed")
+    )
+
+    fun parseVoice(transcript: String): ParsedCandidate {
+        val raw = transcript.trim()
+        val lower = raw.lowercase(Locale.US)
+
+        val amounts = extractVoiceAmounts(raw)
+        val primaryAmount = amounts.firstOrNull()
+
+        val status = detectStatus(lower)
+        val (kind, direction) = detectKindAndDirection(lower, defaultIsOutflow = true)
+        val dateMillis = extractExplicitDate(lower) // NULL unless explicitly stated!
+
+        val counterparty = extractVoiceCounterparty(raw)
+        val category = inferCategory(lower, direction, kind)
+
+        val confidence = when {
+            primaryAmount == null -> ParseConfidence.LOW
+            counterparty.equals("Unlabeled Entry", ignoreCase = true) -> ParseConfidence.LOW
+            dateMillis == null -> ParseConfidence.MEDIUM // needs confirmation of missing date
+            else -> ParseConfidence.HIGH
+        }
+
+        return ParsedCandidate(
+            counterparty = counterparty,
+            amountMinorUnits = primaryAmount,
+            candidateAmountsMinorUnits = amounts,
+            direction = direction,
+            kind = kind,
+            status = status,
+            category = category,
+            dateMillis = dateMillis,
+            confidence = confidence,
+            rawText = raw,
+            source = TransactionSource.VOICE,
+            notes = if (dateMillis == null) "Date not stated in speech" else null
+        )
+    }
+
+    fun parseUpiOrAlertText(
+        rawText: String,
+        source: TransactionSource = TransactionSource.UPI_NOTIFICATION,
+        notificationTimestampMillis: Long? = null
+    ): ParsedCandidate {
+        val raw = rawText.trim()
+        // Remove security disclaimer footer ("If not you, call 1800... / SMS BLOCK ... to 9215676766")
+        val cleaned = raw.replace(securityFooterRegex, "").trim().ifBlank { raw }
+        val lower = cleaned.lowercase(Locale.US)
+
+        val (txnAmounts, balanceLabels) = extractAlertAmounts(cleaned)
+        val primaryAmount = txnAmounts.firstOrNull()
+
+        val status = detectStatus(lower)
+        val (kind, direction) = detectKindAndDirection(lower, defaultIsOutflow = true)
+        val cardLastFour = extractCardLastFour(cleaned)
+        val counterparty = extractAlertCounterparty(cleaned)
+        val explicitDate = extractExplicitDate(lower) ?: notificationTimestampMillis
+        val category = inferCategory("$lower ${counterparty.lowercase(Locale.US)}", direction, kind)
+
+        val confidence = when {
+            primaryAmount == null -> ParseConfidence.LOW
+            counterparty == "Unknown Merchant" -> ParseConfidence.LOW
+            txnAmounts.size > 1 -> ParseConfidence.MEDIUM
+            status == TransactionStatus.FAILED || status == TransactionStatus.PENDING -> ParseConfidence.MEDIUM
+            else -> ParseConfidence.HIGH
+        }
+
+        val notesParts = mutableListOf<String>()
+        if (cardLastFour != null) notesParts.add("Card/Ac XX$cardLastFour")
+        if (balanceLabels.isNotEmpty()) notesParts.add(balanceLabels.first())
+        val notes = notesParts.joinToString(" • ").ifBlank { null }
+
+        return ParsedCandidate(
+            counterparty = counterparty,
+            amountMinorUnits = primaryAmount,
+            candidateAmountsMinorUnits = txnAmounts,
+            direction = direction,
+            kind = kind,
+            status = status,
+            category = category,
+            dateMillis = explicitDate,
+            confidence = confidence,
+            rawText = raw, // Always preserve original raw text for provenance!
+            source = source,
+            notes = notes,
+            cardLastFour = cardLastFour
+        )
+    }
+
+    /** Separates true transaction amounts from Avl Limit / Avl Bal / Min Due / Total Due amounts. */
+    private fun extractAlertAmounts(cleaned: String): Pair<List<Long>, List<String>> {
+        val txnAmounts = mutableListOf<Long>()
+        val skippedBalances = mutableListOf<String>()
+        val allMatches = (currencyAmountRegex.findAll(cleaned) + trailingCurrencyRegex.findAll(cleaned))
+            .sortedBy { it.range.first }
+            .toList()
+
+        for (match in allMatches) {
+            val value = MoneyUtils.parseToMinorUnits(match.groupValues[1]) ?: continue
+            val beforeStart = (match.range.first - 36).coerceAtLeast(0)
+            val prefix = cleaned.substring(beforeStart, match.range.first)
+            val isBalanceOrLimit = nonTxnAmountPrefixRegex.containsMatchIn(prefix)
+            if (isBalanceOrLimit) {
+                val label = prefix.trim().takeLast(20).trimStart('.', ',', ';', ' ')
+                skippedBalances.add("${label.ifBlank { "Avl Limit/Bal" }} ${match.value.trim()}")
+            } else if (!txnAmounts.contains(value)) {
+                txnAmounts.add(value)
+            }
+        }
+        if (txnAmounts.isEmpty()) {
+            // Fallback for bank SMS formats without currency symbol (e.g. SBI "debited by 6610.62")
+            for (match in bareTxnVerbAmountRegex.findAll(cleaned)) {
+                val value = MoneyUtils.parseToMinorUnits(match.groupValues[1]) ?: continue
+                if (!txnAmounts.contains(value)) txnAmounts.add(value)
+            }
+        }
+        return txnAmounts to skippedBalances
+    }
+
+    private fun extractCardLastFour(text: String): String? =
+        cardOrAccountLastFourRegex.find(text)?.groupValues?.getOrNull(1)
+
+    fun parseReceiptOcr(
+        rawText: String,
+        source: TransactionSource = TransactionSource.OCR_IMAGE
+    ): ParsedCandidate {
+        val raw = rawText.trim()
+        val lines = raw.lines().map { it.trim() }.filter { it.isNotEmpty() }
+        val lower = raw.lowercase(Locale.US)
+
+        val labeledAmounts = linkedMapOf<Long, String>()
+        var grandTotalAmount: Long? = null
+
+        val strongTotalKeywords = listOf("grand total", "net payable", "amount paid", "total payable", "total due", "balance due", "total amount", "paid total", "bill total")
+        val genericTotalKeywords = listOf("total")
+        val secondaryKeywords = listOf("subtotal", "sub total", "sub-total", "cgst", "sgst", "igst", "gst", "tax", "vat", "discount", "round off", "tip", "delivery")
+
+        for (line in lines) {
+            val lLine = line.lowercase(Locale.US)
+            val lineAmounts = extractAmountsFromLine(line)
+            if (lineAmounts.isEmpty()) continue
+            val value = lineAmounts.last()
+
+            val matchedLabel = when {
+                strongTotalKeywords.any { lLine.contains(it) } -> {
+                    grandTotalAmount = value
+                    "Total Payable"
+                }
+                secondaryKeywords.any { kw -> lLine.contains(kw) } -> {
+                    when {
+                        lLine.contains("sub") -> "Subtotal"
+                        lLine.contains("gst") || lLine.contains("tax") || lLine.contains("vat") -> "Tax / GST"
+                        lLine.contains("discount") -> "Discount"
+                        lLine.contains("delivery") -> "Delivery"
+                        lLine.contains("tip") -> "Tip"
+                        else -> "Line Item"
+                    }
+                }
+                genericTotalKeywords.any { lLine.contains(it) } -> {
+                    if (grandTotalAmount == null) grandTotalAmount = value
+                    "Total"
+                }
+                else -> "Detected Amount"
+            }
+
+            val existing = labeledAmounts[value]
+            if (existing == null || matchedLabel == "Total Payable" || (matchedLabel == "Total" && existing == "Detected Amount")) {
+                labeledAmounts[value] = matchedLabel
+            }
+        }
+
+        val allCandidates = labeledAmounts.keys.toList()
+        val chosenAmount = grandTotalAmount ?: allCandidates.maxOrNull()
+
+        val status = detectStatus(lower)
+        val (kind, direction) = detectKindAndDirection(lower, defaultIsOutflow = true)
+        val merchant = extractReceiptMerchant(lines)
+        val explicitDate = extractExplicitDate(lower)
+        val category = inferCategory("$lower ${merchant.lowercase(Locale.US)}", direction, kind)
+
+        val confidence = when {
+            chosenAmount == null -> ParseConfidence.LOW
+            grandTotalAmount != null && merchant != "Receipt Merchant" && explicitDate != null -> ParseConfidence.HIGH
+            grandTotalAmount != null -> ParseConfidence.MEDIUM
+            else -> ParseConfidence.LOW
+        }
+
+        return ParsedCandidate(
+            counterparty = merchant,
+            amountMinorUnits = chosenAmount,
+            candidateAmountsMinorUnits = allCandidates.take(6),
+            amountLabels = labeledAmounts,
+            direction = direction,
+            kind = kind,
+            status = status,
+            category = category,
+            dateMillis = explicitDate,
+            confidence = confidence,
+            rawText = raw,
+            source = source,
+            notes = if (explicitDate == null) "No confident date detected on receipt" else null
+        )
+    }
+
+    private fun extractVoiceAmounts(raw: String): List<Long> {
+        val tagged = currencyAmountRegex.findAll(raw)
+            .mapNotNull { MoneyUtils.parseToMinorUnits(it.groupValues[1]) }
+            .toList()
+        if (tagged.isNotEmpty()) return tagged.distinct()
+
+        val trailing = trailingCurrencyRegex.findAll(raw)
+            .mapNotNull { MoneyUtils.parseToMinorUnits(it.groupValues[1]) }
+            .toList()
+        if (trailing.isNotEmpty()) return trailing.distinct()
+
+        return bareAmountRegex.findAll(raw)
+            .mapNotNull { m ->
+                val rawNum = m.groupValues[1]
+                if (rawNum.length == 4 && rawNum.startsWith("20")) return@mapNotNull null
+                MoneyUtils.parseToMinorUnits(rawNum)
+            }
+            .distinct()
+            .toList()
+    }
+
+    private fun extractAmountsFromLine(line: String): List<Long> {
+        val tagged = currencyAmountRegex.findAll(line)
+            .mapNotNull { MoneyUtils.parseToMinorUnits(it.groupValues[1]) }
+            .toList()
+        if (tagged.isNotEmpty()) return tagged
+
+        return bareAmountRegex.findAll(line)
+            .mapNotNull { m ->
+                val token = m.groupValues[1]
+                if (token.length >= 9 && !token.contains(".")) return@mapNotNull null
+                if (token.length == 4 && (token.startsWith("20") || token.startsWith("19"))) return@mapNotNull null
+                if (token.contains(".") || token.contains(",")) {
+                    MoneyUtils.parseToMinorUnits(token)
+                } else if (line.contains(Regex("(?i)(total|paid|amount|tax|gst|subtotal|due)"))) {
+                    MoneyUtils.parseToMinorUnits(token)
+                } else {
+                    null
+                }
+            }
+            .toList()
+    }
+
+    private fun detectStatus(lower: String): TransactionStatus = when {
+        listOf("failed", "declined", "unsuccessful", "not completed", "could not process").any { lower.contains(it) } ->
+            TransactionStatus.FAILED
+        listOf("reversed", "reversal").any { lower.contains(it) } ->
+            TransactionStatus.REVERSED
+        listOf("pending", "processing", "awaiting").any { lower.contains(it) } ->
+            TransactionStatus.PENDING
+        listOf("refunded", "refund successful").any { lower.contains(it) } ->
+            TransactionStatus.REFUNDED
+        listOf(
+            "sent", "paid", "debited", "credited", "received", "success", "completed",
+            "approved", "spent", "charged", "withdrawn", "purchased", "deducted", "transferred"
+        ).any { lower.contains(it) } ->
+            TransactionStatus.SUCCESS
+        else -> TransactionStatus.UNKNOWN
+    }
+
+    private fun detectKindAndDirection(
+        lower: String,
+        defaultIsOutflow: Boolean
+    ): Pair<TransactionKind, TransactionDirection> = when {
+        lower.contains("cashback") -> TransactionKind.CASHBACK to TransactionDirection.INFLOW
+        lower.contains("refund") -> TransactionKind.REFUND to TransactionDirection.INFLOW
+        lower.contains("reversal") || lower.contains("reversed") -> TransactionKind.REVERSAL to TransactionDirection.INFLOW
+        lower.contains("salary") || lower.contains("payroll") -> TransactionKind.SALARY to TransactionDirection.INFLOW
+        listOf("self transfer", "transferred to own", "own account", "card bill payment").any { lower.contains(it) } ->
+            TransactionKind.TRANSFER to TransactionDirection.TRANSFER
+        listOf("credited", "received", "got paid", "deposited", "income", "earned").any { lower.contains(it) } &&
+            !lower.contains("debited") && !lower.contains("paid from") && !lower.contains("sent from") && !lower.contains("spent") ->
+            TransactionKind.INCOME to TransactionDirection.INFLOW
+        listOf("sent", "paid", "debited", "spent", "bought", "purchased", "charged", "withdrawn", "deducted").any { lower.contains(it) } ->
+            TransactionKind.EXPENSE to TransactionDirection.OUTFLOW
+        defaultIsOutflow -> TransactionKind.EXPENSE to TransactionDirection.OUTFLOW
+        else -> TransactionKind.INCOME to TransactionDirection.INFLOW
+    }
+
+    private fun extractVoiceCounterparty(raw: String): String {
+        val patterns = listOf(
+            Regex("""(?i)\b(?:on|for|at|to|from)\s+([A-Za-z][A-Za-z0-9 &'.-]{1,36}?)(?:\s+(?:today|yesterday|on\s+\d|using|via|with|by)\b|$)"""),
+            Regex("""(?i)(?:₹|rs\.?|inr|\$|€|£)?\s*[0-9,]+(?:\.[0-9]{1,2})?\s+([A-Za-z][A-Za-z0-9 &'.-]{1,30})$""")
+        )
+        for (pattern in patterns) {
+            val match = pattern.find(raw)
+            if (match != null) {
+                val cleaned = match.groupValues[1].trim().trimEnd('.', ',', ';')
+                if (cleaned.length >= 2 && cleaned.lowercase(Locale.US) !in setOf("rupees", "rs", "inr", "bucks", "dollars")) {
+                    return cleaned.split(" ").joinToString(" ") { w ->
+                        w.replaceFirstChar { it.titlecase(Locale.getDefault()) }
+                    }
+                }
+            }
+        }
+        return "Unlabeled Entry"
+    }
+
+    private fun extractAlertCounterparty(cleaned: String): String {
+        // Handle HDFC/ICICI Info: UPI/ref/MERCHANT or VPA merchant@bank patterns first
+        val infoUpiMatch = Regex("""(?i)\binfo\s*[:=-]?\s*UPI/[0-9]+/([A-Za-z0-9 &'.@_-]{2,40})""").find(cleaned)
+        if (infoUpiMatch != null) {
+            val candidate = sanitizeMerchant(infoUpiMatch.groupValues[1])
+            if (candidate != null) return candidate
+        }
+        val vpaMatch = Regex("""(?i)\bvpa\s+([A-Za-z0-9._-]+@[A-Za-z0-9]+)""").find(cleaned)
+        if (vpaMatch != null) {
+            val candidate = vpaMatch.groupValues[1].substringBefore("@").replace('.', ' ').trim()
+            if (candidate.length >= 2) return candidate.take(36)
+        }
+
+        // Remove inline date/time clauses ("on 30-Dec-26", "on date 24Dec26", "on 2024-07-15:22:54:36")
+        // so stacked prepositions and inline timestamps never pollute the merchant name.
+        val withoutDateClauses = cleaned
+            .replace(Regex("""(?i)\bon\s+(?:date\s+)?(?:\d{1,2}[-/\s]*$monthToken(?:[-/\s,]*\d{2,4})?|\d{1,2}[-/]\d{1,2}[-/]\d{2,4}|\d{4}[-/]\d{1,2}[-/]\d{1,2}|$monthToken\s+\d{1,2}(?:,?\s+\d{2,4})?|today|yesterday)(?:[:T\s]+\d{1,2}:\d{2}(?::\d{2})?)?\b"""), " ")
+            .replace(Regex("""\s+"""), " ")
+
+        val stopLookahead = """(?=\s+(?:on\s+\d|on\s+date|on\s+(?:today|yesterday)|by|via|using|refno|ref|upi\s*ref|from|to|utr|txn|avl|avail|available|bal|updated|new\s+bal|credit\s+limit|limit|info)\b|\s+:\d|[.;\n]|$)"""
+        val prepPatterns = listOf(
+            Regex("""(?i)\b(?:to|at|towards|for)\s+([A-Za-z0-9][A-Za-z0-9 &'.@/_-]{1,42}?)$stopLookahead"""),
+            Regex("""(?i)\bon\s+([A-Za-z0-9][A-Za-z0-9 &'.@/_-]{1,42}?)$stopLookahead"""),
+            Regex("""(?i)\b(?:from|by)\s+([A-Za-z0-9][A-Za-z0-9 &'.@/_-]{1,42}?)$stopLookahead""")
+        )
+        for (pattern in prepPatterns) {
+            for (match in pattern.findAll(withoutDateClauses)) {
+                val rawCand = match.groupValues[1].trim()
+                val sanitized = sanitizeMerchant(rawCand)
+                if (sanitized != null) return sanitized
+            }
+        }
+        return "Unknown Merchant"
+    }
+
+    private fun sanitizeMerchant(raw: String): String? {
+        val candidate = raw.trim().trimEnd('.', ',', ';', '-', ':', '/')
+        val lower = candidate.lowercase(Locale.US)
+        if (candidate.length < 2) return null
+        if (pureDateLikeRegex.matches(candidate)) return null
+        if (lower.startsWith("a/c") || lower.startsWith("acct") || lower.startsWith("card ") || lower.startsWith("xx")) return null
+        if (lower in setOf("upi", "neft", "imps", "rtgs", "card", "bank", "account", "your", "rs", "inr")) return null
+        if (candidate.matches(Regex("""^[xX*#0-9\s/-]+$"""))) return null
+        return candidate.take(38)
+    }
+
+    private fun extractReceiptMerchant(lines: List<String>): String {
+        val skipWords = listOf("tax invoice", "receipt", "bill", "gstin", "invoice", "date", "time", "order", "phone", "tel:", "www.", "http", "thank you")
+        for (line in lines.take(5)) {
+            val lower = line.lowercase(Locale.US)
+            if (skipWords.any { lower.contains(it) }) continue
+            if (line.length in 2..40 && line.any { it.isLetter() } && !line.matches(Regex("^[0-9\\s:/.,-]+$"))) {
+                return line
+            }
+        }
+        return "Receipt Merchant"
+    }
+
+    /** Strictly returns null unless a recognizable date word or pattern exists in text. */
+    private fun extractExplicitDate(lower: String): Long? {
+        if (lower.contains("today")) {
+            return System.currentTimeMillis()
+        }
+        if (lower.contains("yesterday")) {
+            return Calendar.getInstance().apply { add(Calendar.DAY_OF_YEAR, -1) }.timeInMillis
+        }
+
+        // ISO: 2026-12-30
+        val isoDate = Regex("""\b(\d{4})[-/](\d{1,2})[-/](\d{1,2})\b""").find(lower)
+        if (isoDate != null) {
+            val y = isoDate.groupValues[1].toIntOrNull() ?: return null
+            val m = isoDate.groupValues[2].toIntOrNull() ?: return null
+            val d = isoDate.groupValues[3].toIntOrNull() ?: return null
+            if (m in 1..12 && d in 1..31) return buildNoonMillis(y, m - 1, d)
+        }
+
+        // Named month with optional hyphen/slash/space & 2- or 4-digit year: "30-dec-26", "24dec26", "30 dec 2026"
+        val dmyNamed = Regex("""\b(\d{1,2})[-/\s]*($monthToken)(?:[-/\s,]*(\d{2,4}))?\b""").find(lower)
+        if (dmyNamed != null) {
+            val day = dmyNamed.groupValues[1]
+            val mon = dmyNamed.groupValues[2].take(3)
+            var yearInt = dmyNamed.groupValues[3].toIntOrNull()
+                ?: Calendar.getInstance().get(Calendar.YEAR)
+            if (yearInt < 100) yearInt += 2000
+            return runCatching {
+                val parsed = SimpleDateFormat("d MMM yyyy", Locale.US).parse("$day $mon $yearInt") ?: return null
+                Calendar.getInstance().apply {
+                    time = parsed
+                    set(Calendar.HOUR_OF_DAY, 12)
+                    set(Calendar.MINUTE, 0)
+                    set(Calendar.SECOND, 0)
+                    set(Calendar.MILLISECOND, 0)
+                }.timeInMillis
+            }.getOrNull()
+        }
+
+        // Month-first: "dec 30, 2026"
+        val mdyNamed = Regex("""\b($monthToken)\s+(\d{1,2})(?:,?\s+(\d{2,4}))?\b""").find(lower)
+        if (mdyNamed != null) {
+            val mon = mdyNamed.groupValues[1].take(3)
+            val day = mdyNamed.groupValues[2]
+            var yearInt = mdyNamed.groupValues[3].toIntOrNull()
+                ?: Calendar.getInstance().get(Calendar.YEAR)
+            if (yearInt < 100) yearInt += 2000
+            return runCatching {
+                val parsed = SimpleDateFormat("d MMM yyyy", Locale.US).parse("$day $mon $yearInt") ?: return null
+                Calendar.getInstance().apply {
+                    time = parsed
+                    set(Calendar.HOUR_OF_DAY, 12)
+                    set(Calendar.MINUTE, 0)
+                    set(Calendar.SECOND, 0)
+                    set(Calendar.MILLISECOND, 0)
+                }.timeInMillis
+            }.getOrNull()
+        }
+
+        // Numeric: "30/12/26", "30-12-2026"
+        val numericDate = Regex("""\b(\d{1,2})[/-](\d{1,2})[/-](\d{2,4})\b""").find(lower)
+        if (numericDate != null) {
+            val day = numericDate.groupValues[1].toIntOrNull() ?: return null
+            val month = numericDate.groupValues[2].toIntOrNull() ?: return null
+            var year = numericDate.groupValues[3].toIntOrNull() ?: return null
+            if (year < 100) year += 2000
+            if (month in 1..12 && day in 1..31) return buildNoonMillis(year, month - 1, day)
+        }
+
+        return null
+    }
+
+    private fun buildNoonMillis(year: Int, zeroBasedMonth: Int, day: Int): Long =
+        Calendar.getInstance().apply {
+            set(year, zeroBasedMonth, day, 12, 0, 0)
+            set(Calendar.MILLISECOND, 0)
+        }.timeInMillis
+
+    private fun inferCategory(
+        textLower: String,
+        direction: TransactionDirection,
+        kind: TransactionKind
+    ): String {
+        if (direction == TransactionDirection.TRANSFER) return "Self Transfer"
+        if (kind == TransactionKind.CASHBACK) return "Cashback"
+        if (kind == TransactionKind.REFUND || kind == TransactionKind.REVERSAL) return "Refund"
+        if (kind == TransactionKind.SALARY) return "Salary"
+        for ((category, keywords) in categoryKeywords) {
+            if (keywords.any { textLower.contains(it) }) return category
+        }
+        return when (direction) {
+            TransactionDirection.INFLOW -> "Other Income"
+            TransactionDirection.OUTFLOW -> "Other Expense"
+            TransactionDirection.TRANSFER -> "Self Transfer"
+        }
+    }
+}

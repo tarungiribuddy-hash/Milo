@@ -1,0 +1,14 @@
+<resources>
+    <string name="app_name">Milo</string>
+    <string name="widget_budget_desc">View monthly budget progress and remaining spend</string>
+    <string name="widget_split_desc">Quickly launch bill split calculator and view latest split</string>
+    <string name="widget_voice_desc">Tap to dictate a transaction using voice entry</string>
+    <string name="widget_budget_empty">Open Milo to set a budget</string>
+    <string name="widget_split_empty">Tap to split a bill</string>
+    <string name="widget_voice_label">Speak Expense</string>
+    <string name="upi_listener_label">Milo UPI Alert Reader</string>
+    <string name="notification_channel_drafts">Parsed Transaction Drafts</string>
+    <string name="notification_channel_drafts_desc">Alerts when a new payment notification is parsed into your review inbox</string>
+    <string name="notification_channel_reports">Spending Report Summaries</string>
+    <string name="notification_channel_reports_desc">Weekly, month-end, and year-end spending summaries you can tap to open Reports</string>
+</resources>

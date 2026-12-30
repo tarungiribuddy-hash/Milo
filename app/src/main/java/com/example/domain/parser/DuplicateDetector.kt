@@ -1,0 +1,139 @@
+package com.example.domain.parser
+
+import java.security.MessageDigest
+import java.util.Locale
+import kotlin.math.abs
+
+object DuplicateDetector {
+    private const val TEN_MINUTES_MS = 10 * 60 * 1000L
+    private const val THIRTY_MINUTES_MS = 30 * 60 * 1000L
+
+    private val messageCountPrefixRegex = Regex(
+        """^(?:\d+\s+(?:new\s+)?messages?|messages?)\s*[—–\-:|]\s*""",
+        RegexOption.IGNORE_CASE
+    )
+    private val senderHeaderPrefixRegex = Regex(
+        """^(?:[A-Z]{2}-[A-Z0-9]{4,9}(?:-[A-Z])?|[A-Z]{4,12}\s*(?:bank|card|upi|pay)?)\s*[—–\-:|]\s*""",
+        RegexOption.IGNORE_CASE
+    )
+    private val refIdRegex = Regex(
+        """(?i)(?:upi\s*ref(?:\s*no\.?)?|utr(?:\s*no\.?)?|ref(?:\s*no\.?|\s*id)?|txn\s*(?:id|ref)|rrn|imps\s*ref)\s*[:#\-]?\s*([A-Z0-9]{8,22})"""
+    )
+    private val upiSlashRefRegex = Regex(
+        """(?i)upi/([0-9]{8,20})/"""
+    )
+    private val cardLastFourRegex = Regex(
+        """(?i)(?:card|a/c|acct|account)\s*(?:no\.?\s*)?(?:[xX*#]+|ending\s*(?:in\s*)?)\s*(\d{4})\b|(?:xx|x{1,6}|\*{1,4})\s*(\d{4})\b"""
+    )
+
+    /** Removes volatile messaging-app title wrappers (e.g. "2 new messages —", "VM-ICICIB —"). */
+    fun stripCarrierPrefix(raw: String): String {
+        var cleaned = raw.trim()
+        cleaned = cleaned.replace(messageCountPrefixRegex, "").trim()
+        cleaned = cleaned.replace(senderHeaderPrefixRegex, "").trim()
+        return cleaned
+    }
+
+    fun hashText(raw: String): String {
+        val normalized = stripCarrierPrefix(raw)
+            .lowercase(Locale.US)
+            .replace(Regex("\\s+"), " ")
+            .trim()
+        val digest = MessageDigest.getInstance("SHA-256").digest(normalized.toByteArray(Charsets.UTF_8))
+        return digest.joinToString("") { "%02x".format(it) }.take(24)
+    }
+
+    /** Computes a privacy-safe hash for an extracted UTR / UPI Ref / Txn ID. */
+    fun hashReferenceId(refId: String): String {
+        val normalized = refId.trim().uppercase(Locale.US)
+        val digest = MessageDigest.getInstance("SHA-256").digest("ref:$normalized".toByteArray(Charsets.UTF_8))
+        return digest.joinToString("") { "%02x".format(it) }.take(16)
+    }
+
+    fun extractReferenceId(raw: String): String? {
+        val direct = refIdRegex.find(raw)?.groupValues?.getOrNull(1)?.trim()
+        if (!direct.isNullOrBlank() && direct.any { it.isDigit() }) return direct.uppercase(Locale.US)
+        val slash = upiSlashRefRegex.find(raw)?.groupValues?.getOrNull(1)?.trim()
+        if (!slash.isNullOrBlank()) return slash.uppercase(Locale.US)
+        return null
+    }
+
+    fun extractCardLastFour(text: String?): String? {
+        if (text.isNullOrBlank()) return null
+        val match = cardLastFourRegex.find(text) ?: return null
+        return match.groupValues.drop(1).firstOrNull { it.isNotBlank() }
+    }
+
+    /** Packs body hash and optional hashed reference ID into sourceReference without exposing raw UTR. */
+    fun packSourceReference(bodyHash: String, rawRefId: String?): String {
+        return if (!rawRefId.isNullOrBlank()) {
+            "$bodyHash|r:${hashReferenceId(rawRefId)}"
+        } else {
+            bodyHash
+        }
+    }
+
+    fun extractBodyHash(packedRef: String?): String? =
+        packedRef?.substringBefore("|r:")?.takeIf { it.isNotBlank() }
+
+    fun extractPackedRefHash(packedRef: String?): String? =
+        packedRef?.takeIf { it.contains("|r:") }?.substringAfter("|r:")?.takeIf { it.isNotBlank() }
+
+    fun normalizeCounterparty(name: String): String =
+        name.lowercase(Locale.US)
+            .replace(Regex("[^a-z0-9]+"), " ")
+            .trim()
+
+    fun isLikelyDuplicate(
+        existingHash: String?,
+        existingAmount: Long,
+        existingCounterparty: String,
+        existingDateMillis: Long?,
+        newHash: String,
+        newAmount: Long?,
+        newCounterparty: String,
+        newDateMillis: Long?,
+        existingRefHash: String? = null,
+        newRefHash: String? = null,
+        existingDirection: String? = null,
+        newDirection: String? = null,
+        existingCardLastFour: String? = null,
+        newCardLastFour: String? = null
+    ): Boolean {
+        val cleanExistingHash = extractBodyHash(existingHash)
+        val cleanNewHash = extractBodyHash(newHash)
+        if (!cleanExistingHash.isNullOrBlank() && cleanExistingHash == cleanNewHash) return true
+
+        val resolvedExistingRef = existingRefHash ?: extractPackedRefHash(existingHash)
+        val resolvedNewRef = newRefHash ?: extractPackedRefHash(newHash)
+        if (!resolvedExistingRef.isNullOrBlank() && resolvedExistingRef == resolvedNewRef) return true
+
+        if (newAmount == null || existingAmount != newAmount) return false
+        if (existingDirection != null && newDirection != null && existingDirection != newDirection) return false
+
+        val timeDiff = if (existingDateMillis != null && newDateMillis != null) {
+            abs(existingDateMillis - newDateMillis)
+        } else {
+            null
+        }
+
+        // Same card + exact amount within 10 minutes catches SMS + bank push echo with different merchant labels
+        if (!existingCardLastFour.isNullOrBlank() &&
+            !newCardLastFour.isNullOrBlank() &&
+            existingCardLastFour == newCardLastFour &&
+            timeDiff != null &&
+            timeDiff <= TEN_MINUTES_MS
+        ) {
+            return true
+        }
+
+        val normExisting = normalizeCounterparty(existingCounterparty)
+        val normNew = normalizeCounterparty(newCounterparty)
+        val nameMatches = normExisting.isNotEmpty() && normNew.isNotEmpty() &&
+            (normExisting == normNew || normExisting.contains(normNew) || normNew.contains(normExisting))
+        if (!nameMatches) return false
+
+        // Same amount + matching counterparty within 30 minutes
+        return timeDiff != null && timeDiff <= THIRTY_MINUTES_MS
+    }
+}

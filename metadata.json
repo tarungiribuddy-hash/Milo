@@ -1,0 +1,6 @@
+{
+  "name": "Milo",
+  "description": "Local-first personal finance tracker with manual, UPI notification, OCR receipt/PDF, and voice transaction capture, budgets, splits, reports, and home-screen widgets.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
