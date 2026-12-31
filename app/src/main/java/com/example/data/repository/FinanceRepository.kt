@@ -15,7 +15,6 @@ import com.example.domain.model.TransactionSource
 import com.example.domain.parser.DuplicateDetector
 import com.example.widgets.WidgetUpdater
 import kotlinx.coroutines.flow.Flow
-import kotlinx.coroutines.flow.firstOrNull
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 
@@ -176,8 +175,8 @@ class FinanceRepository(
         val storedRawText = if (redactSensitiveText) redactSensitiveAlertDetails(candidate.rawText) else candidate.rawText
 
         val matchedAccountId = if (!candidate.cardLastFour.isNullOrBlank()) {
-            database.accountDao().observeAll().firstOrNull()
-                ?.firstOrNull { it.lastFour == candidate.cardLastFour }?.id
+            accountDao.getAllSnapshot()
+                .firstOrNull { it.lastFour == candidate.cardLastFour }?.id
         } else null
 
         if (isDup && duplicateTxn != null) {
@@ -359,14 +358,16 @@ class FinanceRepository(
             return "\"${safe.replace("\"", "\"\"")}\""
         }
 
+        private val sensitiveBalanceLimitRegex = Regex(
+            """(?i)((?:avl\.?\s*(?:lmt|limit|bal|balance)|available\s*(?:credit\s*)?(?:lmt|limit|bal|balance)|updated\s*(?:bal|balance)|new\s*(?:bal|balance)|closing\s*bal(?:ance)?|credit\s*limit|total\s*due|min(?:imum)?\s*due)\s*[:=-]?\s*)(?:₹|rs\.?|inr|\$|usd|€|eur|£|gbp)?\s*[0-9][0-9,]*(?:\.[0-9]{1,2})?"""
+        )
+        private val longDigitsRegex = Regex("""\b([0-9]{6,})\b""")
+
         /** Masks sensitive balance/limit amounts and long reference/phone digits before storing raw text. */
         fun redactSensitiveAlertDetails(raw: String): String {
             return raw
-                .replace(
-                    Regex("""(?i)((?:avl\.?\s*(?:lmt|limit|bal|balance)|available\s*(?:credit\s*)?(?:lmt|limit|bal|balance)|updated\s*(?:bal|balance)|new\s*(?:bal|balance)|closing\s*bal(?:ance)?|credit\s*limit|total\s*due|min(?:imum)?\s*due)\s*[:=-]?\s*)(?:₹|rs\.?|inr|\$|usd|€|eur|£|gbp)?\s*[0-9][0-9,]*(?:\.[0-9]{1,2})?"""),
-                    "$1[REDACTED]"
-                )
-                .replace(Regex("""\b([0-9]{6,})\b""")) { m ->
+                .replace(sensitiveBalanceLimitRegex, "$1[REDACTED]")
+                .replace(longDigitsRegex) { m ->
                     val v = m.groupValues[1]
                     "••••${v.takeLast(2)}"
                 }

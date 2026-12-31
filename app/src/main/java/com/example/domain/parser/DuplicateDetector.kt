@@ -29,6 +29,21 @@ object DuplicateDetector {
     private val cardLastFourRegex = Regex(
         """(?i)(?:card|a/c|acct|account)\s*(?:no\.?\s*)?(?:[xX*#]+|ending\s*(?:in\s*)?)\s*(\d{4})\b|(?:xx|x{1,6}|\*{1,4})\s*(\d{4})\b"""
     )
+    private val whitespaceRegex = Regex("""\s+""")
+    private val nonAlnumRegex = Regex("""[^a-z0-9]+""")
+    private val hexDigits = "0123456789abcdef".toCharArray()
+
+    private fun toHex(bytes: ByteArray, takeChars: Int): String {
+        val sb = StringBuilder(takeChars)
+        for (b in bytes) {
+            if (sb.length >= takeChars) break
+            val v = b.toInt() and 0xFF
+            sb.append(hexDigits[v ushr 4])
+            if (sb.length >= takeChars) break
+            sb.append(hexDigits[v and 0x0F])
+        }
+        return sb.toString()
+    }
 
     /** Removes volatile messaging-app title wrappers (e.g. "2 new messages —", "VM-ICICIB —"). */
     fun stripCarrierPrefix(raw: String): String {
@@ -41,17 +56,17 @@ object DuplicateDetector {
     fun hashText(raw: String): String {
         val normalized = stripCarrierPrefix(raw)
             .lowercase(Locale.US)
-            .replace(Regex("\\s+"), " ")
+            .replace(whitespaceRegex, " ")
             .trim()
         val digest = MessageDigest.getInstance("SHA-256").digest(normalized.toByteArray(Charsets.UTF_8))
-        return digest.joinToString("") { "%02x".format(it) }.take(24)
+        return toHex(digest, 24)
     }
 
     /** Computes a privacy-safe hash for an extracted UTR / UPI Ref / Txn ID. */
     fun hashReferenceId(refId: String): String {
         val normalized = refId.trim().uppercase(Locale.US)
         val digest = MessageDigest.getInstance("SHA-256").digest("ref:$normalized".toByteArray(Charsets.UTF_8))
-        return digest.joinToString("") { "%02x".format(it) }.take(16)
+        return toHex(digest, 16)
     }
 
     fun extractReferenceId(raw: String): String? {
@@ -87,7 +102,7 @@ object DuplicateDetector {
 
     fun normalizeCounterparty(name: String): String =
         name.lowercase(Locale.US)
-            .replace(Regex("[^a-z0-9]+"), " ")
+            .replace(nonAlnumRegex, " ")
             .trim()
 
     fun isLikelyDuplicate(

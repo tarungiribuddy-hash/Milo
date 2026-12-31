@@ -31,6 +31,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
+import java.util.Locale
 
 /**
  * Native UPI / Bank / SMS notification listener.
@@ -77,6 +78,7 @@ class UpiNotificationListenerService : NotificationListenerService() {
             val cleanedText = DuplicateDetector.stripCarrierPrefix(preferredText)
             if (isPromotionalSenderHeader(title) || isPromotionalSenderHeader(preferredText)) return@launch
             val ruleAlertMatch = looksLikeFinancialAlert(cleanedText)
+            if (!ruleAlertMatch && isObviousOtpOrMandateNoise(cleanedText)) return@launch
             val aiEligible = prefs.aiSmsParserEnabled && GeminiAlertParser.shouldCheckWithAi(cleanedText)
             if (!ruleAlertMatch && !aiEligible) return@launch
 
@@ -275,6 +277,16 @@ class UpiNotificationListenerService : NotificationListenerService() {
 
         fun isPromotionalSenderHeader(textOrSender: String): Boolean =
             dltPromoHeaderRegex.containsMatchIn(textOrSender.trim())
+
+        fun isObviousOtpOrMandateNoise(text: String): Boolean {
+            if (otpWordRegex.containsMatchIn(text)) return true
+            val lower = text.lowercase(Locale.US)
+            return lower.contains("verification code") ||
+                lower.contains("do not share otp") ||
+                lower.contains("mandate is successfully cancelled") ||
+                lower.contains("mandate cancelled") ||
+                lower.contains("mandate canceled")
+        }
 
         private val blockedChatPackages = setOf(
             "com.whatsapp", "com.whatsapp.w4b", "org.telegram.messenger",

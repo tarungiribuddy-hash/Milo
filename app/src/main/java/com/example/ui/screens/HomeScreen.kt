@@ -2,6 +2,7 @@ package com.example.ui.screens
 
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -62,12 +63,10 @@ import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.layout.ContentScale
-import androidx.compose.ui.platform.LocalInspectionMode
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
-import coil.compose.AsyncImage
 import com.example.R
 import com.example.data.local.TransactionEntity
 import com.example.domain.model.TransactionDirection
@@ -205,39 +204,25 @@ fun HomeScreen(
     val dayOfMonthNow = if (isCurrentMonth) todayCal.get(Calendar.DAY_OF_MONTH).coerceAtMost(daysInMonth) else daysInMonth
     val remainingDaysInMonth = (daysInMonth - dayOfMonthNow + 1).coerceAtLeast(1)
 
-    // Daily spending map for the selected month (excludes failed/refunded/reversed/transfers)
-    val dailySpendMap = remember(monthTransactions, daysInMonth) {
-        val map = (1..daysInMonth).associateWith { 0L }.toMutableMap()
-        monthTransactions
-            .filter {
-                it.status != TransactionStatus.FAILED &&
-                    it.status != TransactionStatus.REFUNDED &&
-                    it.status != TransactionStatus.REVERSED &&
-                    it.direction == TransactionDirection.OUTFLOW &&
-                    it.transactionDateMillis != null
-            }
-            .forEach { txn ->
-                val d = Calendar.getInstance().apply { timeInMillis = txn.transactionDateMillis!! }.get(Calendar.DAY_OF_MONTH)
-                map[d] = (map[d] ?: 0L) + txn.amountMinorUnits
-            }
-        map
-    }
-
-    val dailySpendByKey = remember(uiState.committedTransactions) {
-        val map = mutableMapOf<String, Long>()
-        uiState.committedTransactions
-            .filter {
-                it.status != TransactionStatus.FAILED &&
-                    it.status != TransactionStatus.REFUNDED &&
-                    it.status != TransactionStatus.REVERSED &&
-                    it.direction == TransactionDirection.OUTFLOW &&
-                    it.transactionDateMillis != null
-            }
-            .forEach { txn ->
-                val key = dayKeyFmt.format(Date(txn.transactionDateMillis!!))
-                map[key] = (map[key] ?: 0L) + txn.amountMinorUnits
-            }
-        map
+    // Daily spending maps for the selected month (excludes failed/refunded/reversed/transfers)
+    val (dailySpendMap, dailySpendByKey) = remember(monthTransactions, daysInMonth) {
+        val byDay = (1..daysInMonth).associateWith { 0L }.toMutableMap()
+        val byKey = mutableMapOf<String, Long>()
+        val cal = Calendar.getInstance()
+        for (txn in monthTransactions) {
+            if (txn.status == TransactionStatus.FAILED ||
+                txn.status == TransactionStatus.REFUNDED ||
+                txn.status == TransactionStatus.REVERSED ||
+                txn.direction != TransactionDirection.OUTFLOW
+            ) continue
+            val dt = txn.transactionDateMillis ?: continue
+            cal.timeInMillis = dt
+            val d = cal.get(Calendar.DAY_OF_MONTH)
+            byDay[d] = (byDay[d] ?: 0L) + txn.amountMinorUnits
+            val key = MoneyUtils.dayKeyOf(dt)
+            byKey[key] = (byKey[key] ?: 0L) + txn.amountMinorUnits
+        }
+        byDay to byKey
     }
 
     // Full scrollable month circular date strip (every day 1..daysInMonth of selectedYm)
@@ -722,19 +707,15 @@ fun HomeScreen(
                     monthBudget != null && budgetPct >= monthBudget.alertThresholdPercent -> HeroAmberStart to HeroAmberEnd
                     else -> HeroEmeraldStart to HeroEmeraldEnd
                 }
-                val previewPainter = if (LocalInspectionMode.current) painterResource(R.drawable.img_hero_finance_banner) else null
-
                 Surface(
                     modifier = Modifier.fillMaxWidth(),
                     shape = RoundedCornerShape(20.dp),
                     color = gradStart
                 ) {
                     Box(modifier = Modifier.fillMaxWidth()) {
-                        AsyncImage(
-                            model = R.drawable.img_hero_finance_banner,
+                        Image(
+                            painter = painterResource(R.drawable.img_hero_finance_banner),
                             contentDescription = null,
-                            placeholder = previewPainter,
-                            error = previewPainter,
                             contentScale = ContentScale.Crop,
                             modifier = Modifier
                                 .matchParentSize()

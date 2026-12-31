@@ -31,11 +31,15 @@ import com.example.integrations.upi.UpiNotificationListenerService
 import com.example.integrations.voice.VoiceCaptureManager
 import com.example.integrations.voice.VoiceUiState
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.flowOn
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
 
@@ -105,38 +109,55 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         MetaFlags(ym, upiOn, dupWarn, banner, locked)
     }
 
+    private val dataBundleFlow = combine(
+        repository.allTransactions,
+        repository.allAccounts,
+        repository.allBudgets,
+        repository.allSplits,
+        repository.allIntakeRecords
+    ) { txns, accounts, budgets, splits, intake ->
+        DataBundle(txns, accounts, budgets, splits, intake)
+    }.distinctUntilChanged()
+
+    private val coreFinanceFlow = combine(
+        dataBundleFlow,
+        prefsManager.preferencesFlow.map { it.currency.code }.distinctUntilChanged(),
+        _selectedYearMonth
+    ) { data, currencyCode, ym ->
+        val prevYm = MoneyUtils.shiftYearMonth(ym, -1)
+        CoreFinanceSnapshot(
+            data = data,
+            selectedYearMonth = ym,
+            committed = data.txns.filter { !it.isDraft },
+            drafts = data.txns.filter { it.isDraft },
+            summary = FinanceCalculator.summarize(data.txns, ym, currencyCode),
+            previousMonthSummary = FinanceCalculator.summarize(data.txns, prevYm, currencyCode)
+        )
+    }.flowOn(Dispatchers.Default)
+
     val uiState: StateFlow<MainUiState> = combine(
-        combine(
-            repository.allTransactions,
-            repository.allAccounts,
-            repository.allBudgets,
-            repository.allSplits,
-            repository.allIntakeRecords
-        ) { txns, accounts, budgets, splits, intake ->
-            DataBundle(txns, accounts, budgets, splits, intake)
-        },
-        prefsManager.preferencesFlow,
+        coreFinanceFlow,
+        prefsManager.preferencesFlow.distinctUntilChanged(),
         transientFlow,
         metaFlow
-    ) { data, prefs, transient, meta ->
+    ) { finance, prefs, transient, meta ->
         if (!lockInitialized) {
             lockInitialized = true
             if (prefs.appLockEnabled && prefs.hasPinSet) {
                 _isLocked.value = true
             }
         }
-        val prevYm = MoneyUtils.shiftYearMonth(meta.yearMonth, -1)
         MainUiState(
-            selectedYearMonth = meta.yearMonth,
-            transactions = data.txns,
-            committedTransactions = data.txns.filter { !it.isDraft },
-            draftTransactions = data.txns.filter { it.isDraft },
-            accounts = data.accounts,
-            budgets = data.budgets,
-            splits = data.splits,
-            intakeRecords = data.intake,
-            summary = FinanceCalculator.summarize(data.txns, meta.yearMonth, prefs.currency.code),
-            previousMonthSummary = FinanceCalculator.summarize(data.txns, prevYm, prefs.currency.code),
+            selectedYearMonth = finance.selectedYearMonth,
+            transactions = finance.data.txns,
+            committedTransactions = finance.committed,
+            draftTransactions = finance.drafts,
+            accounts = finance.data.accounts,
+            budgets = finance.data.budgets,
+            splits = finance.data.splits,
+            intakeRecords = finance.data.intake,
+            summary = finance.summary,
+            previousMonthSummary = finance.previousMonthSummary,
             preferences = prefs,
             entitlement = container.entitlementService.currentStatus(),
             upiListenerEnabled = meta.upiOn,
@@ -682,6 +703,15 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val budgets: List<BudgetEntity>,
         val splits: List<SplitEntity>,
         val intake: List<IntakeRecordEntity>
+    )
+
+    private data class CoreFinanceSnapshot(
+        val data: DataBundle,
+        val selectedYearMonth: String,
+        val committed: List<TransactionEntity>,
+        val drafts: List<TransactionEntity>,
+        val summary: AccountingSummary,
+        val previousMonthSummary: AccountingSummary
     )
 
     private data class TransientIntake(

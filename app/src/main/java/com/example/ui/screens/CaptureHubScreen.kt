@@ -6,6 +6,7 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -59,13 +60,11 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.platform.LocalInspectionMode
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
-import coil.compose.AsyncImage
 import com.example.R
 import com.example.data.local.TransactionEntity
 import com.example.domain.model.ParsedCandidate
@@ -285,7 +284,6 @@ fun CaptureHubScreen(
                 // OCR RECEIPT / SCREENSHOT / PDF
                 1 -> {
                     item {
-                        val preview = if (LocalInspectionMode.current) painterResource(R.drawable.img_ocr_scan_guide) else null
                         Surface(
                             shape = RoundedCornerShape(20.dp),
                             color = MaterialTheme.colorScheme.surface,
@@ -299,11 +297,9 @@ fun CaptureHubScreen(
                                 horizontalAlignment = Alignment.CenterHorizontally,
                                 verticalArrangement = Arrangement.spacedBy(12.dp)
                             ) {
-                                AsyncImage(
-                                    model = R.drawable.img_ocr_scan_guide,
+                                Image(
+                                    painter = painterResource(R.drawable.img_ocr_scan_guide),
                                     contentDescription = "Receipt OCR scan guide",
-                                    placeholder = preview,
-                                    error = preview,
                                     contentScale = ContentScale.Crop,
                                     modifier = Modifier
                                         .fillMaxWidth(0.75f)

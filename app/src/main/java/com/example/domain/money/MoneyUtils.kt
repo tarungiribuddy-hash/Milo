@@ -12,6 +12,14 @@ import java.util.Locale
 
 object MoneyUtils {
     private val HUNDRED = BigDecimal(100)
+    private val currencyLabelRegex = Regex("(?i)\\b(rs\\.?|inr|usd|eur|gbp)\\b")
+
+    private val yearMonthFmt = ThreadLocal.withInitial { SimpleDateFormat("yyyy-MM", Locale.US) }
+    private val dayKeyFmt = ThreadLocal.withInitial { SimpleDateFormat("yyyy-MM-dd", Locale.US) }
+    private val monthLabelFmt = ThreadLocal.withInitial { SimpleDateFormat("MMMM yyyy", Locale.getDefault()) }
+    private val dateLabelFmt = ThreadLocal.withInitial { SimpleDateFormat("dd MMM yyyy", Locale.getDefault()) }
+    private val dateTimeLabelFmt = ThreadLocal.withInitial { SimpleDateFormat("dd MMM yyyy, hh:mm a", Locale.getDefault()) }
+    private val dayHeaderFmt = ThreadLocal.withInitial { SimpleDateFormat("EEE, dd MMM yyyy", Locale.getDefault()) }
 
     /** Parses user or OCR text decimal string into exact minor units (paise/cents) without Float/Double loss. */
     fun parseToMinorUnits(raw: String): Long? {
@@ -21,7 +29,7 @@ object MoneyUtils {
             .replace("$", "")
             .replace("€", "")
             .replace("£", "")
-            .replace(Regex("(?i)\\b(rs\\.?|inr|usd|eur|gbp)\\b"), "")
+            .replace(currencyLabelRegex, "")
             .trim()
         if (cleaned.isEmpty()) return null
         return try {
@@ -46,17 +54,11 @@ object MoneyUtils {
         val decimal = BigDecimal.valueOf(absMinor).divide(HUNDRED, 2, RoundingMode.HALF_UP)
         val hasFraction = absMinor % 100L != 0L
 
-        val pattern = if (currency == CurrencyOption.INR) {
-            if (hasFraction || showDecimalsWhenWhole) "#,##0.00" else "#,##0"
-        } else {
-            if (hasFraction || showDecimalsWhenWhole) "#,##0.00" else "#,##0"
-        }
-
-        val locale = if (currency == CurrencyOption.INR) Locale.forLanguageTag("en-IN") else Locale.US
         val formattedNumber = if (currency == CurrencyOption.INR) {
             formatIndianGrouping(decimal, hasFraction || showDecimalsWhenWhole)
         } else {
-            DecimalFormat(pattern, DecimalFormatSymbols(locale)).format(decimal)
+            val pattern = if (hasFraction || showDecimalsWhenWhole) "#,##0.00" else "#,##0"
+            DecimalFormat(pattern, DecimalFormatSymbols(Locale.US)).format(decimal)
         }
 
         val sign = when {
@@ -77,14 +79,14 @@ object MoneyUtils {
         } else {
             val lastThree = intPart.takeLast(3)
             val rest = intPart.dropLast(3)
-            val sb = StringBuilder()
+            val sb = StringBuilder(rest.length + rest.length / 2 + 4)
             var count = 0
             for (i in rest.length - 1 downTo 0) {
                 sb.append(rest[i])
                 count++
                 if (count % 2 == 0 && i != 0) sb.append(',')
             }
-            sb.reverse().toString() + "," + lastThree
+            sb.reverse().append(',').append(lastThree).toString()
         }
         return if (showDecimals) "$groupedInt.$fracPart" else groupedInt
     }
@@ -99,23 +101,23 @@ object MoneyUtils {
         }
     }
 
-    fun currentYearMonth(timeMillis: Long = System.currentTimeMillis()): String {
-        val fmt = SimpleDateFormat("yyyy-MM", Locale.US)
-        return fmt.format(Date(timeMillis))
-    }
+    fun currentYearMonth(timeMillis: Long = System.currentTimeMillis()): String =
+        yearMonthFmt.get()!!.format(Date(timeMillis))
+
+    fun dayKeyOf(timeMillis: Long): String =
+        dayKeyFmt.get()!!.format(Date(timeMillis))
 
     fun formatMonthLabel(yearMonth: String): String {
         return try {
-            val parser = SimpleDateFormat("yyyy-MM", Locale.US)
-            val date = parser.parse(yearMonth) ?: return yearMonth
-            SimpleDateFormat("MMMM yyyy", Locale.getDefault()).format(date)
+            val date = yearMonthFmt.get()!!.parse(yearMonth) ?: return yearMonth
+            monthLabelFmt.get()!!.format(date)
         } catch (_: Exception) {
             yearMonth
         }
     }
 
     fun shiftYearMonth(yearMonth: String, deltaMonths: Int): String {
-        val parser = SimpleDateFormat("yyyy-MM", Locale.US)
+        val parser = yearMonthFmt.get()!!
         val cal = Calendar.getInstance()
         cal.time = parser.parse(yearMonth) ?: Date()
         cal.add(Calendar.MONTH, deltaMonths)
@@ -124,14 +126,12 @@ object MoneyUtils {
 
     fun formatDateLabel(millis: Long?): String {
         if (millis == null) return "Date not stated"
-        val fmt = SimpleDateFormat("dd MMM yyyy", Locale.getDefault())
-        return fmt.format(Date(millis))
+        return dateLabelFmt.get()!!.format(Date(millis))
     }
 
     fun formatDateTimeLabel(millis: Long?): String {
         if (millis == null) return "Date not stated"
-        val fmt = SimpleDateFormat("dd MMM yyyy, hh:mm a", Locale.getDefault())
-        return fmt.format(Date(millis))
+        return dateTimeLabelFmt.get()!!.format(Date(millis))
     }
 
     fun formatDayHeader(millis: Long?): String {
@@ -143,9 +143,9 @@ object MoneyUtils {
                 now.get(Calendar.DAY_OF_YEAR) == target.get(Calendar.DAY_OF_YEAR) -> "Today"
             now.get(Calendar.YEAR) == target.get(Calendar.YEAR) &&
                 now.get(Calendar.DAY_OF_YEAR) - 1 == target.get(Calendar.DAY_OF_YEAR) -> "Yesterday"
-            else -> SimpleDateFormat("EEE, dd MMM yyyy", Locale.getDefault()).format(Date(millis))
+            else -> dayHeaderFmt.get()!!.format(Date(millis))
         }
     }
 
-    fun yearMonthOf(millis: Long): String = SimpleDateFormat("yyyy-MM", Locale.US).format(Date(millis))
+    fun yearMonthOf(millis: Long): String = yearMonthFmt.get()!!.format(Date(millis))
 }

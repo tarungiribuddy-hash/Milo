@@ -1,6 +1,7 @@
 package com.example.data.local
 
 import androidx.room.Entity
+import androidx.room.Index
 import androidx.room.PrimaryKey
 import com.example.domain.model.AccountType
 import com.example.domain.model.BudgetPeriod
@@ -13,7 +14,13 @@ import com.example.domain.model.TransactionSource
 import com.example.domain.model.TransactionStatus
 import java.util.UUID
 
-@Entity(tableName = "transactions")
+@Entity(
+    tableName = "transactions",
+    indices = [
+        Index(value = ["transactionDateMillis"]),
+        Index(value = ["isDraft"])
+    ]
+)
 data class TransactionEntity(
     @PrimaryKey val id: String = UUID.randomUUID().toString(),
     val counterparty: String,
@@ -49,7 +56,10 @@ data class AccountEntity(
     val createdAtMillis: Long = System.currentTimeMillis()
 )
 
-@Entity(tableName = "budgets")
+@Entity(
+    tableName = "budgets",
+    indices = [Index(value = ["yearMonth"])]
+)
 data class BudgetEntity(
     @PrimaryKey val id: String = UUID.randomUUID().toString(),
     val name: String,
@@ -73,7 +83,10 @@ data class SplitEntity(
     val createdAtMillis: Long = System.currentTimeMillis()
 )
 
-@Entity(tableName = "intake_records")
+@Entity(
+    tableName = "intake_records",
+    indices = [Index(value = ["textHash"])]
+)
 data class IntakeRecordEntity(
     @PrimaryKey val id: String = UUID.randomUUID().toString(),
     val sourceType: TransactionSource,

@@ -6,6 +6,8 @@ import androidx.room.Room
 import androidx.room.RoomDatabase
 import androidx.room.TypeConverter
 import androidx.room.TypeConverters
+import androidx.room.migration.Migration
+import androidx.sqlite.db.SupportSQLiteDatabase
 import com.example.domain.model.AccountType
 import com.example.domain.model.BudgetPeriod
 import com.example.domain.model.ParseConfidence
@@ -53,7 +55,7 @@ class FinanceTypeConverters {
         SplitEntity::class,
         IntakeRecordEntity::class
     ],
-    version = 1,
+    version = 2,
     exportSchema = false
 )
 @TypeConverters(FinanceTypeConverters::class)
@@ -67,6 +69,15 @@ abstract class AboutMoneyDatabase : RoomDatabase() {
     companion object {
         @Volatile private var INSTANCE: AboutMoneyDatabase? = null
 
+        private val MIGRATION_1_2 = object : Migration(1, 2) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_transactions_transactionDateMillis` ON `transactions` (`transactionDateMillis`)")
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_transactions_isDraft` ON `transactions` (`isDraft`)")
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_budgets_yearMonth` ON `budgets` (`yearMonth`)")
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_intake_records_textHash` ON `intake_records` (`textHash`)")
+            }
+        }
+
         fun getInstance(context: Context): AboutMoneyDatabase =
             INSTANCE ?: synchronized(this) {
                 INSTANCE ?: Room.databaseBuilder(
@@ -74,6 +85,7 @@ abstract class AboutMoneyDatabase : RoomDatabase() {
                     AboutMoneyDatabase::class.java,
                     "aboutmoney_local.db"
                 )
+                    .addMigrations(MIGRATION_1_2)
                     .fallbackToDestructiveMigrationOnDowngrade(true)
                     .build()
                     .also { INSTANCE = it }

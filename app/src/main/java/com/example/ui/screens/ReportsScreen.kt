@@ -146,12 +146,13 @@ fun ReportsScreen(
                 it.transactionDateMillis != null &&
                 it.transactionDateMillis in start until end
         }
+        val cal = Calendar.getInstance()
         when (selectedPeriod) {
             ReportPeriod.WEEK -> {
                 val map = (1..7).associateWith { 0L }.toMutableMap()
                 filtered.forEach { txn ->
                     val dt = txn.transactionDateMillis ?: return@forEach
-                    val cal = Calendar.getInstance().apply { timeInMillis = dt }
+                    cal.timeInMillis = dt
                     val dow = cal.get(Calendar.DAY_OF_WEEK)
                     val idx = if (dow == Calendar.SUNDAY) 7 else dow - 1 // Mon=1 .. Sun=7
                     map[idx] = (map[idx] ?: 0L) + txn.amountMinorUnits
@@ -162,7 +163,8 @@ fun ReportsScreen(
                 val map = (1..31).associateWith { 0L }.toMutableMap()
                 filtered.forEach { txn ->
                     val dt = txn.transactionDateMillis ?: return@forEach
-                    val day = Calendar.getInstance().apply { timeInMillis = dt }.get(Calendar.DAY_OF_MONTH)
+                    cal.timeInMillis = dt
+                    val day = cal.get(Calendar.DAY_OF_MONTH)
                     map[day] = (map[day] ?: 0L) + txn.amountMinorUnits
                 }
                 map.entries.sortedBy { it.key }.map { it.key to it.value }
@@ -171,7 +173,8 @@ fun ReportsScreen(
                 val map = (1..12).associateWith { 0L }.toMutableMap()
                 filtered.forEach { txn ->
                     val dt = txn.transactionDateMillis ?: return@forEach
-                    val month = Calendar.getInstance().apply { timeInMillis = dt }.get(Calendar.MONTH) + 1
+                    cal.timeInMillis = dt
+                    val month = cal.get(Calendar.MONTH) + 1
                     map[month] = (map[month] ?: 0L) + txn.amountMinorUnits
                 }
                 map.entries.sortedBy { it.key }.map { it.key to it.value }

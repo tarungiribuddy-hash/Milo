@@ -69,6 +69,38 @@ object TransactionParser {
     private val pureDateLikeRegex = Regex(
         """(?i)^(?:\d{1,2}[-/\s]+$monthToken(?:[-/\s,]+\d{2,4})?|\d{1,2}[-/]\d{1,2}[-/]\d{2,4}|\d{4}[-/]\d{1,2}[-/]\d{1,2}|$monthToken\s+\d{1,2}(?:,?\s+\d{2,4})?|today|yesterday)$"""
     )
+    private val receiptLineAmountHintRegex = Regex("(?i)(total|paid|amount|tax|gst|subtotal|due)")
+    private val receivedFromPeerRegex = Regex("""\b(?:sent|paid|transferred)\s+(?:to\s+)?you\b""")
+    private val rewardTeaserPhraseRegex = Regex("""(?i)\bearned\s+(?:a\s+)?(?:reward|scratch\s*card|points|coins)\b""")
+    private val voiceCounterpartyPatterns = listOf(
+        Regex("""(?i)\b(?:on|for|at|to|from)\s+([A-Za-z][A-Za-z0-9 &'.-]{1,36}?)(?:\s+(?:today|yesterday|on\s+\d|using|via|with|by)\b|$)"""),
+        Regex("""(?i)(?:₹|rs\.?|inr|\$|€|£)?\s*[0-9,]+(?:\.[0-9]{1,2})?\s+([A-Za-z][A-Za-z0-9 &'.-]{1,30})$""")
+    )
+    private val infoUpiRegex = Regex("""(?i)\binfo\s*[:=-]?\s*UPI/[0-9]+/([A-Za-z0-9 &'.@_* -]{2,40})""")
+    private val peerSenderRegex = Regex(
+        """(?i)^\s*([A-Za-z][A-Za-z0-9 .'-]{1,38}?)\s+(?:sent|paid|transferred)\s+(?:[A-Za-z₹$€£0-9.,\s]*?\s+)?(?:to\s+)?you\b"""
+    )
+    private val vpaRegex = Regex("""(?i)\bvpa\s+([A-Za-z0-9.*_-]+@[A-Za-z0-9]+)""")
+    private val inlineDateClauseRegex = Regex(
+        """(?i)\bon\s+(?:date\s+)?(?:\d{1,2}[-/\s]*$monthToken(?:[-/\s,]*\d{2,4})?|\d{1,2}[-/]\d{1,2}[-/]\d{2,4}|\d{4}[-/]\d{1,2}[-/]\d{1,2}|$monthToken\s+\d{1,2}(?:,?\s+\d{2,4})?|today|yesterday)(?:[:T\s]+\d{1,2}:\d{2}(?::\d{2})?)?\b"""
+    )
+    private val whitespaceRegex = Regex("""\s+""")
+    private val stopLookahead =
+        """(?=\s+(?:on\s+\d|on\s+date|on\s+(?:today|yesterday)|was\s+|has\s+been\s+|is\s+(?:successfully|completed|pending|failed|declined)|by\b|via\b|using\b|refno\b|ref\b|upi\s*ref|from\b|to\b|utr\b|txn\b|avl\b|avail\b|available\b|bal\b|updated\b|new\s+bal|credit\s+limit|limit\b|info\b)|\s*\(upi|\s+:\d|[.;\n]|$)"""
+    private val toAtMerchantRegex = Regex("""(?i)\b(?:to|at|towards)\s+([A-Za-z0-9][A-Za-z0-9 &'.@*/_-]{1,42}?)$stopLookahead""")
+    private val onMerchantRegex = Regex("""(?i)\bon\s+([A-Za-z0-9][A-Za-z0-9 &'.@*/_-]{1,42}?)$stopLookahead""")
+    private val forMerchantRegex = Regex("""(?i)\bfor\s+([A-Za-z0-9][A-Za-z0-9 &'.@*/_-]{1,42}?)$stopLookahead""")
+    private val fromMerchantRegex = Regex("""(?i)\b(?:from|by)\s+([A-Za-z0-9][A-Za-z0-9 &'.@*/_-]{1,42}?)$stopLookahead""")
+    private val inflowPrepPatterns = listOf(fromMerchantRegex, toAtMerchantRegex, onMerchantRegex, forMerchantRegex)
+    private val outflowPrepPatterns = listOf(toAtMerchantRegex, onMerchantRegex, forMerchantRegex, fromMerchantRegex)
+    private val maskedAccountOnlyRegex = Regex("""^[xX*#0-9\s/-]+$""")
+    private val numericLineOnlyRegex = Regex("^[0-9\\s:/.,-]+$")
+    private val isoDateRegex = Regex("""\b(\d{4})[-/](\d{1,2})[-/](\d{1,2})\b""")
+    private val dmyNamedRegex = Regex("""\b(\d{1,2})[-/\s]*($monthToken)(?:[-/\s,]*(\d{2,4}))?\b""")
+    private val mdyNamedRegex = Regex("""\b($monthToken)\s+(\d{1,2})(?:,?\s+(\d{2,4}))?\b""")
+    private val numericDateRegex = Regex("""\b(\d{1,2})[/-](\d{1,2})[/-](\d{2,4})\b""")
+    private val dayMonthOnlyRegex = Regex("""\bon\s+(\d{1,2})[/-](\d{1,2})(?!\s*[/-]\d)\b""")
+    private val namedDateFmt = ThreadLocal.withInitial { SimpleDateFormat("d MMM yyyy", Locale.US) }
 
     private val categoryKeywords: List<Pair<String, List<String>>> = listOf(
         "Coffee & Cafes" to listOf("coffee", "cafe", "starbucks", "blue tokai", "chai", "tea", "latte"),
@@ -340,7 +372,7 @@ object TransactionParser {
                 if (token.length == 4 && (token.startsWith("20") || token.startsWith("19"))) return@mapNotNull null
                 if (token.contains(".") || token.contains(",")) {
                     MoneyUtils.parseToMinorUnits(token)
-                } else if (line.contains(Regex("(?i)(total|paid|amount|tax|gst|subtotal|due)"))) {
+                } else if (line.contains(receiptLineAmountHintRegex)) {
                     MoneyUtils.parseToMinorUnits(token)
                 } else {
                     null
@@ -370,8 +402,8 @@ object TransactionParser {
         lower: String,
         defaultIsOutflow: Boolean
     ): Pair<TransactionKind, TransactionDirection> {
-        val receivedFromPeer = Regex("""\b(?:sent|paid|transferred)\s+(?:to\s+)?you\b""").containsMatchIn(lower)
-        val isRewardTeaser = Regex("""(?i)\bearned\s+(?:a\s+)?(?:reward|scratch\s*card|points|coins)\b""").containsMatchIn(lower)
+        val receivedFromPeer = receivedFromPeerRegex.containsMatchIn(lower)
+        val isRewardTeaser = rewardTeaserPhraseRegex.containsMatchIn(lower)
         val hasOutflowPhrase = listOf(
             "debited", "paid from", "sent from", "spent", "purchased",
             "your payment", "payment of", "payment for", "purchase on", "purchase at"
@@ -403,11 +435,7 @@ object TransactionParser {
     }
 
     private fun extractVoiceCounterparty(raw: String): String {
-        val patterns = listOf(
-            Regex("""(?i)\b(?:on|for|at|to|from)\s+([A-Za-z][A-Za-z0-9 &'.-]{1,36}?)(?:\s+(?:today|yesterday|on\s+\d|using|via|with|by)\b|$)"""),
-            Regex("""(?i)(?:₹|rs\.?|inr|\$|€|£)?\s*[0-9,]+(?:\.[0-9]{1,2})?\s+([A-Za-z][A-Za-z0-9 &'.-]{1,30})$""")
-        )
-        for (pattern in patterns) {
+        for (pattern in voiceCounterpartyPatterns) {
             val match = pattern.find(raw)
             if (match != null) {
                 val cleaned = match.groupValues[1].trim().trimEnd('.', ',', ';')
@@ -426,23 +454,21 @@ object TransactionParser {
         direction: TransactionDirection = TransactionDirection.OUTFLOW
     ): String {
         // 1. Handle HDFC/ICICI Info: UPI/ref/MERCHANT
-        val infoUpiMatch = Regex("""(?i)\binfo\s*[:=-]?\s*UPI/[0-9]+/([A-Za-z0-9 &'.@_* -]{2,40})""").find(cleaned)
+        val infoUpiMatch = infoUpiRegex.find(cleaned)
         if (infoUpiMatch != null) {
             val candidate = sanitizeMerchant(infoUpiMatch.groupValues[1])
             if (candidate != null) return candidate
         }
 
         // 2. Handle P2P UPI push notifications: "Katta Sirisha sent you ₹10 — HDFC bank account..."
-        val peerSenderMatch = Regex(
-            """(?i)^\s*([A-Za-z][A-Za-z0-9 .'-]{1,38}?)\s+(?:sent|paid|transferred)\s+(?:[A-Za-z₹$€£0-9.,\s]*?\s+)?(?:to\s+)?you\b"""
-        ).find(cleaned)
+        val peerSenderMatch = peerSenderRegex.find(cleaned)
         if (peerSenderMatch != null) {
             val candidate = sanitizeMerchant(peerSenderMatch.groupValues[1])
             if (candidate != null) return candidate
         }
 
         // 3. Handle VPA handles including masked ones like "VPA *ha95@okaxis"
-        val vpaMatch = Regex("""(?i)\bvpa\s+([A-Za-z0-9.*_-]+@[A-Za-z0-9]+)""").find(cleaned)
+        val vpaMatch = vpaRegex.find(cleaned)
         if (vpaMatch != null) {
             val fullVpa = vpaMatch.groupValues[1].trim()
             val handle = fullVpa.substringBefore("@").trim()
@@ -453,21 +479,15 @@ object TransactionParser {
         // Remove inline date/time clauses ("on 30-Dec-26", "on date 24Dec26", "on 2024-07-15:22:54:36")
         // so stacked prepositions and inline timestamps never pollute the merchant name.
         val withoutDateClauses = cleaned
-            .replace(Regex("""(?i)\bon\s+(?:date\s+)?(?:\d{1,2}[-/\s]*$monthToken(?:[-/\s,]*\d{2,4})?|\d{1,2}[-/]\d{1,2}[-/]\d{2,4}|\d{4}[-/]\d{1,2}[-/]\d{1,2}|$monthToken\s+\d{1,2}(?:,?\s+\d{2,4})?|today|yesterday)(?:[:T\s]+\d{1,2}:\d{2}(?::\d{2})?)?\b"""), " ")
-            .replace(Regex("""\s+"""), " ")
-
-        val stopLookahead = """(?=\s+(?:on\s+\d|on\s+date|on\s+(?:today|yesterday)|was\s+|has\s+been\s+|is\s+(?:successfully|completed|pending|failed|declined)|by\b|via\b|using\b|refno\b|ref\b|upi\s*ref|from\b|to\b|utr\b|txn\b|avl\b|avail\b|available\b|bal\b|updated\b|new\s+bal|credit\s+limit|limit\b|info\b)|\s*\(upi|\s+:\d|[.;\n]|$)"""
-        val toAtPattern = Regex("""(?i)\b(?:to|at|towards)\s+([A-Za-z0-9][A-Za-z0-9 &'.@*/_-]{1,42}?)$stopLookahead""")
-        val onPattern = Regex("""(?i)\bon\s+([A-Za-z0-9][A-Za-z0-9 &'.@*/_-]{1,42}?)$stopLookahead""")
-        val forPattern = Regex("""(?i)\bfor\s+([A-Za-z0-9][A-Za-z0-9 &'.@*/_-]{1,42}?)$stopLookahead""")
-        val fromPattern = Regex("""(?i)\b(?:from|by)\s+([A-Za-z0-9][A-Za-z0-9 &'.@*/_-]{1,42}?)$stopLookahead""")
+            .replace(inlineDateClauseRegex, " ")
+            .replace(whitespaceRegex, " ")
 
         // For INFLOW ("credited to Bank A/c from Sender"), prefer from/by before to/at;
         // for OUTFLOW, prefer to/at, then on (merchant/platform), then for, then from/by.
         val prepPatterns = if (direction == TransactionDirection.INFLOW) {
-            listOf(fromPattern, toAtPattern, onPattern, forPattern)
+            inflowPrepPatterns
         } else {
-            listOf(toAtPattern, onPattern, forPattern, fromPattern)
+            outflowPrepPatterns
         }
         for (pattern in prepPatterns) {
             for (match in pattern.findAll(withoutDateClauses)) {
@@ -493,7 +513,7 @@ object TransactionParser {
                 "purchase", "order", "payment", "reward", "transaction", "txn", "claim", "cashback"
             )
         ) return null
-        if (candidate.matches(Regex("""^[xX*#0-9\s/-]+$"""))) return null
+        if (candidate.matches(maskedAccountOnlyRegex)) return null
         return candidate.take(38)
     }
 
@@ -515,7 +535,7 @@ object TransactionParser {
         for (line in lines.take(5)) {
             val lower = line.lowercase(Locale.US)
             if (skipWords.any { lower.contains(it) }) continue
-            if (line.length in 2..40 && line.any { it.isLetter() } && !line.matches(Regex("^[0-9\\s:/.,-]+$"))) {
+            if (line.length in 2..40 && line.any { it.isLetter() } && !line.matches(numericLineOnlyRegex)) {
                 return line
             }
         }
@@ -532,7 +552,7 @@ object TransactionParser {
         }
 
         // ISO: 2026-12-30
-        val isoDate = Regex("""\b(\d{4})[-/](\d{1,2})[-/](\d{1,2})\b""").find(lower)
+        val isoDate = isoDateRegex.find(lower)
         if (isoDate != null) {
             val y = isoDate.groupValues[1].toIntOrNull() ?: return null
             val m = isoDate.groupValues[2].toIntOrNull() ?: return null
@@ -541,7 +561,7 @@ object TransactionParser {
         }
 
         // Named month with optional hyphen/slash/space & 2- or 4-digit year: "30-dec-26", "24dec26", "30 dec 2026"
-        val dmyNamed = Regex("""\b(\d{1,2})[-/\s]*($monthToken)(?:[-/\s,]*(\d{2,4}))?\b""").find(lower)
+        val dmyNamed = dmyNamedRegex.find(lower)
         if (dmyNamed != null) {
             val day = dmyNamed.groupValues[1]
             val mon = dmyNamed.groupValues[2].take(3)
@@ -549,7 +569,7 @@ object TransactionParser {
                 ?: Calendar.getInstance().get(Calendar.YEAR)
             if (yearInt < 100) yearInt += 2000
             return runCatching {
-                val parsed = SimpleDateFormat("d MMM yyyy", Locale.US).parse("$day $mon $yearInt") ?: return null
+                val parsed = namedDateFmt.get()!!.parse("$day $mon $yearInt") ?: return null
                 Calendar.getInstance().apply {
                     time = parsed
                     set(Calendar.HOUR_OF_DAY, 12)
@@ -561,7 +581,7 @@ object TransactionParser {
         }
 
         // Month-first: "dec 30, 2026"
-        val mdyNamed = Regex("""\b($monthToken)\s+(\d{1,2})(?:,?\s+(\d{2,4}))?\b""").find(lower)
+        val mdyNamed = mdyNamedRegex.find(lower)
         if (mdyNamed != null) {
             val mon = mdyNamed.groupValues[1].take(3)
             val day = mdyNamed.groupValues[2]
@@ -569,7 +589,7 @@ object TransactionParser {
                 ?: Calendar.getInstance().get(Calendar.YEAR)
             if (yearInt < 100) yearInt += 2000
             return runCatching {
-                val parsed = SimpleDateFormat("d MMM yyyy", Locale.US).parse("$day $mon $yearInt") ?: return null
+                val parsed = namedDateFmt.get()!!.parse("$day $mon $yearInt") ?: return null
                 Calendar.getInstance().apply {
                     time = parsed
                     set(Calendar.HOUR_OF_DAY, 12)
@@ -581,7 +601,7 @@ object TransactionParser {
         }
 
         // Numeric: "30/12/26", "30-12-2026"
-        val numericDate = Regex("""\b(\d{1,2})[/-](\d{1,2})[/-](\d{2,4})\b""").find(lower)
+        val numericDate = numericDateRegex.find(lower)
         if (numericDate != null) {
             val day = numericDate.groupValues[1].toIntOrNull() ?: return null
             val month = numericDate.groupValues[2].toIntOrNull() ?: return null
@@ -591,7 +611,7 @@ object TransactionParser {
         }
 
         // Day-month without year when explicitly prefixed with "on" (e.g. "On 16-07")
-        val dayMonthOnly = Regex("""\bon\s+(\d{1,2})[/-](\d{1,2})(?!\s*[/-]\d)\b""").find(lower)
+        val dayMonthOnly = dayMonthOnlyRegex.find(lower)
         if (dayMonthOnly != null) {
             val day = dayMonthOnly.groupValues[1].toIntOrNull() ?: return null
             val month = dayMonthOnly.groupValues[2].toIntOrNull() ?: return null

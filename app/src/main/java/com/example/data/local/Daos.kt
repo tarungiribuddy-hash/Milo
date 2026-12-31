@@ -49,6 +49,9 @@ interface AccountDao {
     @Query("SELECT * FROM accounts ORDER BY createdAtMillis ASC")
     fun observeAll(): Flow<List<AccountEntity>>
 
+    @Query("SELECT * FROM accounts ORDER BY createdAtMillis ASC")
+    suspend fun getAllSnapshot(): List<AccountEntity>
+
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun upsert(account: AccountEntity)
 
