@@ -43,7 +43,8 @@ data class AppPreferences(
     val pinLockoutUntilMillis: Long = 0L,
     val pinHash: String = "",
     val pinSalt: String = "",
-    val customTrustedPackages: Set<String> = emptySet()
+    val customTrustedPackages: Set<String> = emptySet(),
+    val aiSmsParserEnabled: Boolean = true
 )
 
 class PreferencesManager(private val context: Context) {
@@ -70,6 +71,7 @@ class PreferencesManager(private val context: Context) {
         val PIN_HASH = stringPreferencesKey("pin_hash")
         val PIN_SALT = stringPreferencesKey("pin_salt")
         val CUSTOM_TRUSTED_PACKAGES = stringSetPreferencesKey("custom_trusted_packages")
+        val AI_SMS_PARSER_ENABLED = booleanPreferencesKey("ai_sms_parser_enabled")
     }
 
     val preferencesFlow: Flow<AppPreferences> = context.dataStore.data.map { prefs ->
@@ -100,7 +102,8 @@ class PreferencesManager(private val context: Context) {
             pinLockoutUntilMillis = prefs[Keys.PIN_LOCKOUT_UNTIL] ?: 0L,
             pinHash = hash,
             pinSalt = prefs[Keys.PIN_SALT].orEmpty(),
-            customTrustedPackages = prefs[Keys.CUSTOM_TRUSTED_PACKAGES] ?: emptySet()
+            customTrustedPackages = prefs[Keys.CUSTOM_TRUSTED_PACKAGES] ?: emptySet(),
+            aiSmsParserEnabled = prefs[Keys.AI_SMS_PARSER_ENABLED] ?: true
         )
     }
 
@@ -150,6 +153,10 @@ class PreferencesManager(private val context: Context) {
 
     suspend fun setRedactRawAlertText(enabled: Boolean) {
         context.dataStore.edit { it[Keys.REDACT_RAW_ALERT] = enabled }
+    }
+
+    suspend fun setAiSmsParserEnabled(enabled: Boolean) {
+        context.dataStore.edit { it[Keys.AI_SMS_PARSER_ENABLED] = enabled }
     }
 
     suspend fun setBlockScreenshotsWhenLocked(enabled: Boolean) {

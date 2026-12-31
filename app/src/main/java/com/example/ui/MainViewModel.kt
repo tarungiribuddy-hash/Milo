@@ -21,11 +21,17 @@ import com.example.domain.model.ThemeMode
 import com.example.domain.model.TransactionSource
 import com.example.domain.money.MoneyUtils
 import com.example.domain.parser.TransactionParser
+import android.util.Log
+import com.example.integrations.ai.AiAlertAnalysis
+import com.example.integrations.ai.AiAlertUiState
+import com.example.integrations.ai.GeminiAlertParser
 import com.example.integrations.ocr.OcrResult
 import com.example.integrations.ocr.OcrService
 import com.example.integrations.upi.UpiNotificationListenerService
 import com.example.integrations.voice.VoiceCaptureManager
 import com.example.integrations.voice.VoiceUiState
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
@@ -52,6 +58,7 @@ data class MainUiState(
     val activeOcrResult: OcrResult? = null,
     val activeVoiceCandidate: ParsedCandidate? = null,
     val activeAlertCandidate: ParsedCandidate? = null,
+    val aiAlertState: AiAlertUiState = AiAlertUiState.Idle,
     val alertDuplicateWarning: String? = null,
     val statusBannerMessage: String? = null,
     val isLocked: Boolean = false
@@ -72,6 +79,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val _activeOcrResult = MutableStateFlow<OcrResult?>(null)
     private val _activeVoiceCandidate = MutableStateFlow<ParsedCandidate?>(null)
     private val _activeAlertCandidate = MutableStateFlow<ParsedCandidate?>(null)
+    private val _aiAlertState = MutableStateFlow<AiAlertUiState>(AiAlertUiState.Idle)
     private val _alertDuplicateWarning = MutableStateFlow<String?>(null)
     private val _bannerMessage = MutableStateFlow<String?>(null)
     private val _isLocked = MutableStateFlow(false)
@@ -82,9 +90,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         _ocrError,
         _activeOcrResult,
         _activeVoiceCandidate,
-        _activeAlertCandidate
-    ) { ocrBusy, ocrErr, ocrRes, voiceCand, alertCand ->
-        TransientIntake(ocrBusy, ocrErr, ocrRes, voiceCand, alertCand)
+        combine(_activeAlertCandidate, _aiAlertState) { alertCand, aiState -> alertCand to aiState }
+    ) { ocrBusy, ocrErr, ocrRes, voiceCand, (alertCand, aiState) ->
+        TransientIntake(ocrBusy, ocrErr, ocrRes, voiceCand, alertCand, aiState)
     }
 
     private val metaFlow = combine(
@@ -137,6 +145,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             activeOcrResult = transient.ocrRes,
             activeVoiceCandidate = transient.voiceCand,
             activeAlertCandidate = transient.alertCand,
+            aiAlertState = transient.aiState,
             alertDuplicateWarning = meta.dupWarn,
             statusBannerMessage = meta.banner,
             isLocked = meta.locked && prefs.appLockEnabled
@@ -268,20 +277,130 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     // --- Alert / UPI Text Parser ---
     fun parseAlertText(rawText: String, source: TransactionSource = TransactionSource.TEXT_PASTE) {
         if (rawText.isBlank()) return
+        val cleaned = com.example.domain.parser.DuplicateDetector.stripCarrierPrefix(rawText)
+        _aiAlertState.value = AiAlertUiState.Idle
+        _alertDuplicateWarning.value = null
+        if (UpiNotificationListenerService.isPromotionalSenderHeader(rawText) ||
+            !UpiNotificationListenerService.looksLikeFinancialAlert(cleaned)
+        ) {
+            _activeAlertCandidate.value = null
+            _bannerMessage.value = "Blocked by offline rules (OTP / promo / non-transaction)"
+            return
+        }
         val candidate = TransactionParser.parseUpiOrAlertText(
-            rawText = rawText,
+            rawText = cleaned,
             source = source,
             notificationTimestampMillis = null // Don't fabricate timestamp for pasted alert unless stated
         )
         _activeAlertCandidate.value = candidate
-        _alertDuplicateWarning.value = null
+    }
+
+    fun analyzeAlertWithAi(
+        rawText: String,
+        ingestIfTransaction: Boolean = false,
+        source: TransactionSource = TransactionSource.TEXT_PASTE
+    ) {
+        if (rawText.isBlank()) return
+        viewModelScope.launch {
+            _aiAlertState.value = AiAlertUiState.Loading
+            _alertDuplicateWarning.value = null
+            try {
+                val cleaned = com.example.domain.parser.DuplicateDetector.stripCarrierPrefix(rawText)
+                val analysis: AiAlertAnalysis = GeminiAlertParser.analyzeAlert(
+                    rawText = cleaned,
+                    source = source,
+                    notificationTimestampMillis = null,
+                    sourceAppHint = "Manual Paste"
+                )
+                _aiAlertState.value = AiAlertUiState.Success(analysis)
+
+                val prefs = uiState.value.preferences
+                if (!analysis.classification.isTransaction || analysis.candidate == null) {
+                    _activeAlertCandidate.value = null
+                    repository.recordFilteredAlert(
+                        rawText = cleaned,
+                        classificationLabel = analysis.classification.label,
+                        reason = analysis.reason,
+                        fileName = "Manual Paste",
+                        source = source,
+                        redactSensitiveText = prefs.redactRawAlertText
+                    )
+                    _bannerMessage.value = "Blocked (${analysis.classification.label}): ${analysis.reason}"
+                } else {
+                    val candidate = analysis.candidate
+                    if (ingestIfTransaction) {
+                        val saveAsDraft = !prefs.autoSaveHighConfidenceUpi
+                        val outcome: IntakeOutcome = repository.ingestParsedCandidate(
+                            candidate = candidate,
+                            currency = prefs.currency.code,
+                            fileName = "Manual Paste (AI)",
+                            forceDraft = saveAsDraft,
+                            checkDuplicates = prefs.duplicateDetectionEnabled,
+                            redactSensitiveText = prefs.redactRawAlertText,
+                            overrideRefId = analysis.extractedReferenceId
+                        )
+                        _activeAlertCandidate.value = candidate
+                        _alertDuplicateWarning.value = if (outcome.isDuplicate) {
+                            "Duplicate detected — skipped adding it again."
+                        } else {
+                            null
+                        }
+                        _bannerMessage.value = when {
+                            outcome.isDuplicate -> "Duplicate alert skipped"
+                            outcome.draftTransaction != null && !saveAsDraft -> "AI verified & added to Ledger"
+                            outcome.draftTransaction != null -> "AI verified & queued in Review Inbox"
+                            else -> "Saved raw text to intake log (no amount detected)"
+                        }
+                    } else {
+                        _activeAlertCandidate.value = candidate
+                    }
+                }
+            } catch (e: TimeoutCancellationException) {
+                Log.e(TAG, "AI alert analysis timed out", e)
+                _aiAlertState.value = AiAlertUiState.Error(
+                    "AI analysis timed out. Check your connection or use Offline Rule Parse."
+                )
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Log.e(TAG, "AI alert analysis failed", e)
+                _aiAlertState.value = AiAlertUiState.Error(
+                    e.localizedMessage ?: "AI analysis failed."
+                )
+            }
+        }
     }
 
     fun ingestAlertAsDraft(rawText: String, source: TransactionSource = TransactionSource.TEXT_PASTE) {
         if (rawText.isBlank()) return
+        if (uiState.value.preferences.aiSmsParserEnabled) {
+            analyzeAlertWithAi(rawText, ingestIfTransaction = true, source = source)
+        } else {
+            ingestAlertOfflineRulesOnly(rawText, source)
+        }
+    }
+
+    fun ingestAlertOfflineRulesOnly(rawText: String, source: TransactionSource = TransactionSource.TEXT_PASTE) {
+        if (rawText.isBlank()) return
         viewModelScope.launch {
             val prefs = uiState.value.preferences
             val cleaned = com.example.domain.parser.DuplicateDetector.stripCarrierPrefix(rawText)
+            if (UpiNotificationListenerService.isPromotionalSenderHeader(rawText) ||
+                !UpiNotificationListenerService.looksLikeFinancialAlert(cleaned)
+            ) {
+                _activeAlertCandidate.value = null
+                _alertDuplicateWarning.value = null
+                repository.recordFilteredAlert(
+                    rawText = cleaned,
+                    classificationLabel = "Filtered (Rule)",
+                    reason = "Detected OTP, promotional offer, mandate notice, or non-transaction alert",
+                    fileName = "Manual Paste",
+                    source = source,
+                    redactSensitiveText = prefs.redactRawAlertText
+                )
+                _bannerMessage.value = "Blocked non-transaction alert (OTP / promo / offer)"
+                return@launch
+            }
             val candidate = TransactionParser.parseUpiOrAlertText(cleaned, source, null)
             val saveAsDraft = !prefs.autoSaveHighConfidenceUpi
             val outcome: IntakeOutcome = repository.ingestParsedCandidate(
@@ -309,6 +428,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun clearAlertCandidate() {
         _activeAlertCandidate.value = null
+        _aiAlertState.value = AiAlertUiState.Idle
         _alertDuplicateWarning.value = null
     }
 
@@ -431,6 +551,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun setRedactRawAlertText(enabled: Boolean) {
         viewModelScope.launch { prefsManager.setRedactRawAlertText(enabled) }
+    }
+
+    fun setAiSmsParserEnabled(enabled: Boolean) {
+        viewModelScope.launch { prefsManager.setAiSmsParserEnabled(enabled) }
     }
 
     fun setBlockScreenshotsWhenLocked(enabled: Boolean) {
@@ -565,7 +689,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val ocrErr: String?,
         val ocrRes: OcrResult?,
         val voiceCand: ParsedCandidate?,
-        val alertCand: ParsedCandidate?
+        val alertCand: ParsedCandidate?,
+        val aiState: AiAlertUiState
     )
 
     private data class MetaFlags(
@@ -575,4 +700,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val banner: String?,
         val locked: Boolean
     )
+
+    private companion object {
+        private const val TAG = "MainViewModel"
+    }
 }

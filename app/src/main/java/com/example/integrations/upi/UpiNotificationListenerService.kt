@@ -12,10 +12,16 @@ import android.provider.Settings
 import android.provider.Telephony
 import android.service.notification.NotificationListenerService
 import android.service.notification.StatusBarNotification
+import android.util.Log
 import com.example.AboutMoneyApp
 import com.example.domain.model.TransactionSource
 import com.example.domain.parser.DuplicateDetector
 import com.example.domain.parser.TransactionParser
+import com.example.integrations.ai.AlertMessageClass
+import com.example.integrations.ai.GeminiAlertParser
+import com.example.integrations.ai.configureAppCheck
+import com.google.firebase.FirebaseApp
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -69,12 +75,15 @@ class UpiNotificationListenerService : NotificationListenerService() {
                 rawCombined
             }
             val cleanedText = DuplicateDetector.stripCarrierPrefix(preferredText)
-            if (!looksLikeFinancialAlert(cleanedText)) return@launch
+            if (isPromotionalSenderHeader(title) || isPromotionalSenderHeader(preferredText)) return@launch
+            val ruleAlertMatch = looksLikeFinancialAlert(cleanedText)
+            val aiEligible = prefs.aiSmsParserEnabled && GeminiAlertParser.shouldCheckWithAi(cleanedText)
+            if (!ruleAlertMatch && !aiEligible) return@launch
 
             if (prefs.restrictNotificationsToTrustedApps &&
                 !isTrustedSourcePackage(pkg, defaultSmsPkg, prefs.customTrustedPackages)
             ) {
-                if (pkg.isNotBlank() && pkg !in blockedChatPackages) {
+                if (ruleAlertMatch && pkg.isNotBlank() && pkg !in blockedChatPackages) {
                     recordBlockedAlertPackage(pkg)
                 }
                 return@launch
@@ -84,16 +93,83 @@ class UpiNotificationListenerService : NotificationListenerService() {
             val notifKey = "$pkg:$bodyHash"
             if (isRecentlyProcessed(notifKey, sbn.postTime)) return@launch
 
+            val appLabel = resolveAppLabel(this@UpiNotificationListenerService, pkg)
+            val appDisplay = if (appLabel.isNotBlank() && !appLabel.equals(pkg, ignoreCase = true)) {
+                "$appLabel ($pkg)"
+            } else {
+                pkg
+            }
+
+            if (prefs.aiSmsParserEnabled) {
+                if (FirebaseApp.getApps(this@UpiNotificationListenerService).isEmpty()) {
+                    configureAppCheck(this@UpiNotificationListenerService, null)
+                }
+                val aiOutcome = try {
+                    GeminiAlertParser.analyzeAlert(
+                        rawText = cleanedText,
+                        source = TransactionSource.UPI_NOTIFICATION,
+                        notificationTimestampMillis = sbn.postTime,
+                        sourceAppHint = appDisplay
+                    )
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    Log.e(TAG, "AI alert analysis failed; falling back to local rule parser", e)
+                    null
+                }
+
+                if (aiOutcome != null) {
+                    if (!aiOutcome.classification.isTransaction) {
+                        if (aiOutcome.classification != AlertMessageClass.NON_FINANCIAL) {
+                            app.container.repository.recordFilteredAlert(
+                                rawText = cleanedText,
+                                classificationLabel = aiOutcome.classification.label,
+                                reason = aiOutcome.reason,
+                                fileName = appDisplay,
+                                source = TransactionSource.UPI_NOTIFICATION,
+                                redactSensitiveText = prefs.redactRawAlertText
+                            )
+                        }
+                        return@launch
+                    }
+                    val aiCand = aiOutcome.candidate
+                    if (aiCand != null && aiCand.amountMinorUnits != null) {
+                        val annotated = aiCand.copy(
+                            notes = listOfNotNull(aiCand.notes, "App: $appDisplay")
+                                .joinToString(" • ")
+                                .ifBlank { null }
+                        )
+                        app.container.repository.ingestParsedCandidate(
+                            candidate = annotated,
+                            currency = prefs.currency.code,
+                            fileName = appDisplay,
+                            forceDraft = !prefs.autoSaveHighConfidenceUpi,
+                            checkDuplicates = prefs.duplicateDetectionEnabled,
+                            redactSensitiveText = prefs.redactRawAlertText,
+                            overrideRefId = aiOutcome.extractedReferenceId
+                        )
+                        return@launch
+                    }
+                }
+            }
+
+            // Offline / fallback rule-based parsing
+            if (!ruleAlertMatch) return@launch
             val candidate = TransactionParser.parseUpiOrAlertText(
                 rawText = cleanedText,
                 source = TransactionSource.UPI_NOTIFICATION,
                 notificationTimestampMillis = sbn.postTime
             )
             if (candidate.amountMinorUnits != null) {
+                val annotatedCandidate = candidate.copy(
+                    notes = listOfNotNull(candidate.notes, "App: $appDisplay")
+                        .joinToString(" • ")
+                        .ifBlank { null }
+                )
                 app.container.repository.ingestParsedCandidate(
-                    candidate = candidate,
+                    candidate = annotatedCandidate,
                     currency = prefs.currency.code,
-                    fileName = pkg,
+                    fileName = appDisplay,
                     forceDraft = !prefs.autoSaveHighConfidenceUpi,
                     checkDuplicates = prefs.duplicateDetectionEnabled,
                     redactSensitiveText = prefs.redactRawAlertText
@@ -108,6 +184,7 @@ class UpiNotificationListenerService : NotificationListenerService() {
     }
 
     companion object {
+        private const val TAG = "UpiNotifListener"
         private val _recentBlockedAlertPackages = MutableStateFlow<List<String>>(emptyList())
         val recentBlockedAlertPackages: StateFlow<List<String>> = _recentBlockedAlertPackages.asStateFlow()
 
@@ -180,12 +257,24 @@ class UpiNotificationListenerService : NotificationListenerService() {
 
         private val nonTransactionKeywords = listOf(
             "otp is", "one time password", "verification code", "do not share",
-            "requested money", "collect request", "has requested", "approve collect",
-            "pre-approved", "apply now", "offer valid", "loan up to",
+            "valid till", "requested money", "collect request", "has requested", "approve collect",
+            "pre-approved", "apply now", "offer valid", "offer for ", "loan up to",
+            "insta loan", "loan on credit card", "processing fee",
+            "limit increase", "enjoy seamless spending", "celebrate festive", "lifetime free",
+            "cashpoints", "benefits +", "recharge with", "get unlimited", "zero convenience fee",
+            "up to rs", "up to ₹", "up to inr", "win up to", "win rs", "win ₹",
+            "scratch card", "scratchcard", "unlock reward",
             "mandate is successfully cancelled", "mandate cancelled", "mandate canceled",
             "mandate revoked", "mandate paused", "mandate created", "mandate modified",
             "autopay cancelled", "autopay canceled", "autopay paused"
         )
+
+        private val otpWordRegex = Regex("""(?i)\b(?:otp|one[\s-]?time[\s-]?password)\b""")
+        private val promoOfferLinkRegex = Regex("""(?i)\b(?:t&c|apply\s+now|tap:|click\s+here)\b.*https?://|https?://.*\b(?:t&c|offer)\b""")
+        private val dltPromoHeaderRegex = Regex("""(?i)^[a-z0-9]{2}-[a-z0-9]{4,10}-p(?:\s*[—–\-:|]|$)""")
+
+        fun isPromotionalSenderHeader(textOrSender: String): Boolean =
+            dltPromoHeaderRegex.containsMatchIn(textOrSender.trim())
 
         private val blockedChatPackages = setOf(
             "com.whatsapp", "com.whatsapp.w4b", "org.telegram.messenger",
@@ -248,7 +337,7 @@ class UpiNotificationListenerService : NotificationListenerService() {
             return resolved.mapNotNull { info ->
                 val pkg = info.activityInfo?.packageName ?: return@mapNotNull null
                 if (pkg == context.packageName || pkg in blockedChatPackages) return@mapNotNull null
-                val label = info.loadLabel(pm)?.toString()?.takeIf { it.isNotBlank() } ?: pkg
+                val label = info.loadLabel(pm).toString().takeIf { it.isNotBlank() } ?: pkg
                 pkg to label
             }.distinctBy { it.first }
         }
@@ -290,8 +379,11 @@ class UpiNotificationListenerService : NotificationListenerService() {
         }
 
         fun looksLikeFinancialAlert(text: String): Boolean {
+            if (isPromotionalSenderHeader(text)) return false
             val lower = text.lowercase()
+            if (otpWordRegex.containsMatchIn(lower)) return false
             if (nonTransactionKeywords.any { lower.contains(it) }) return false
+            if (promoOfferLinkRegex.containsMatchIn(lower)) return false
             return financialKeywords.any { lower.contains(it) } &&
                 lower.any { it.isDigit() }
         }

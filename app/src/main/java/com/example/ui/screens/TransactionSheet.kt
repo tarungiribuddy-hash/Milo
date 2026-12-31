@@ -143,6 +143,17 @@ fun TransactionEditorSheet(
                             )
                             ConfidenceBadge(existing.parseConfidence)
                         }
+                        val sourceAppTag = existing.notes
+                            ?.split("•")
+                            ?.map { it.trim() }
+                            ?.firstOrNull { it.startsWith("App:", ignoreCase = true) }
+                        if (!sourceAppTag.isNullOrBlank()) {
+                            Text(
+                                "Captured from $sourceAppTag",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.primary
+                            )
+                        }
                         if (existing.originalAmountMinorUnits != null && existing.originalAmountMinorUnits != existing.amountMinorUnits) {
                             Text(
                                 "Original parsed amount: ${MoneyUtils.format(existing.originalAmountMinorUnits, currencyCode)}",

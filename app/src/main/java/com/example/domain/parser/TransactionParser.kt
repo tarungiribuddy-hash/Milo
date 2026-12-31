@@ -39,7 +39,10 @@ object TransactionParser {
     )
 
     private val ctaNoiseRegex = Regex(
-        """(?i)(?:[.\s—–-]+)?\b(?:tap\s+(?:here\s+)?to\s+(?:check|view|open|pay|see|know\s+more)|tap\s+for\s+(?:details|more)|click\s+(?:here\s+)?to\s+(?:check|view|open|know\s+more)|check\s+now|view\s+details)\b.*$"""
+        """(?i)(?:[.\s—–-]+)?\b(?:(?:tap|click)\s+(?:here\s+)?to\s+(?:check|view|open|pay|see|claim|clime|unlock|redeem|collect|know\s+more)|tap\s+for\s+(?:details|more)|check\s+now|view\s+details)\b.*$"""
+    )
+    private val rewardLeadTeaserRegex = Regex(
+        """(?i)^\s*(?:good\s+news[!.:,\s-]*)?(?:you(?:'ve|\s+have)\s+(?:earned|won|unlocked)\s+(?:a\s+)?(?:reward|scratch\s*card|points|coins)[!.:,\s-]*)(?=\s*(?:your\s+)?(?:payment|purchase|order|txn|transaction)\b)"""
     )
 
     private val bareTxnVerbAmountRegex = Regex(
@@ -132,6 +135,7 @@ object TransactionParser {
         val cleaned = raw
             .replace(securityFooterRegex, "")
             .replace(ctaNoiseRegex, "")
+            .replace(rewardLeadTeaserRegex, "")
             .trim()
             .ifBlank { raw }
         val lower = cleaned.lowercase(Locale.US)
@@ -367,6 +371,15 @@ object TransactionParser {
         defaultIsOutflow: Boolean
     ): Pair<TransactionKind, TransactionDirection> {
         val receivedFromPeer = Regex("""\b(?:sent|paid|transferred)\s+(?:to\s+)?you\b""").containsMatchIn(lower)
+        val isRewardTeaser = Regex("""(?i)\bearned\s+(?:a\s+)?(?:reward|scratch\s*card|points|coins)\b""").containsMatchIn(lower)
+        val hasOutflowPhrase = listOf(
+            "debited", "paid from", "sent from", "spent", "purchased",
+            "your payment", "payment of", "payment for", "purchase on", "purchase at"
+        ).any { lower.contains(it) }
+        val hasEarnedIncome = !isRewardTeaser && lower.contains("earned")
+        val hasInflowKeyword = hasEarnedIncome ||
+            listOf("credited", "received", "got paid", "deposited", "income").any { lower.contains(it) }
+
         return when {
             lower.contains("cashback") -> TransactionKind.CASHBACK to TransactionDirection.INFLOW
             lower.contains("refund") -> TransactionKind.REFUND to TransactionDirection.INFLOW
@@ -376,10 +389,13 @@ object TransactionParser {
                 TransactionKind.TRANSFER to TransactionDirection.TRANSFER
             receivedFromPeer ->
                 TransactionKind.INCOME to TransactionDirection.INFLOW
-            listOf("credited", "received", "got paid", "deposited", "income", "earned").any { lower.contains(it) } &&
-                !lower.contains("debited") && !lower.contains("paid from") && !lower.contains("sent from") && !lower.contains("spent") ->
+            hasInflowKeyword && !hasOutflowPhrase ->
                 TransactionKind.INCOME to TransactionDirection.INFLOW
-            listOf("sent", "paid", "debited", "spent", "bought", "purchased", "charged", "withdrawn", "deducted").any { lower.contains(it) } ->
+            listOf(
+                "sent", "paid", "debited", "spent", "bought", "purchased",
+                "charged", "withdrawn", "deducted", "payment of", "your payment",
+                "purchase on", "purchase at"
+            ).any { lower.contains(it) } ->
                 TransactionKind.EXPENSE to TransactionDirection.OUTFLOW
             defaultIsOutflow -> TransactionKind.EXPENSE to TransactionDirection.OUTFLOW
             else -> TransactionKind.INCOME to TransactionDirection.INFLOW
@@ -440,16 +456,18 @@ object TransactionParser {
             .replace(Regex("""(?i)\bon\s+(?:date\s+)?(?:\d{1,2}[-/\s]*$monthToken(?:[-/\s,]*\d{2,4})?|\d{1,2}[-/]\d{1,2}[-/]\d{2,4}|\d{4}[-/]\d{1,2}[-/]\d{1,2}|$monthToken\s+\d{1,2}(?:,?\s+\d{2,4})?|today|yesterday)(?:[:T\s]+\d{1,2}:\d{2}(?::\d{2})?)?\b"""), " ")
             .replace(Regex("""\s+"""), " ")
 
-        val stopLookahead = """(?=\s+(?:on\s+\d|on\s+date|on\s+(?:today|yesterday)|by|via|using|refno|ref|upi\s*ref|from|to|utr|txn|avl|avail|available|bal|updated|new\s+bal|credit\s+limit|limit|info)\b|\s*\(upi|\s+:\d|[.;\n]|$)"""
-        val toPattern = Regex("""(?i)\b(?:to|at|towards|for)\s+([A-Za-z0-9][A-Za-z0-9 &'.@*/_-]{1,42}?)$stopLookahead""")
+        val stopLookahead = """(?=\s+(?:on\s+\d|on\s+date|on\s+(?:today|yesterday)|was\s+|has\s+been\s+|is\s+(?:successfully|completed|pending|failed|declined)|by\b|via\b|using\b|refno\b|ref\b|upi\s*ref|from\b|to\b|utr\b|txn\b|avl\b|avail\b|available\b|bal\b|updated\b|new\s+bal|credit\s+limit|limit\b|info\b)|\s*\(upi|\s+:\d|[.;\n]|$)"""
+        val toAtPattern = Regex("""(?i)\b(?:to|at|towards)\s+([A-Za-z0-9][A-Za-z0-9 &'.@*/_-]{1,42}?)$stopLookahead""")
         val onPattern = Regex("""(?i)\bon\s+([A-Za-z0-9][A-Za-z0-9 &'.@*/_-]{1,42}?)$stopLookahead""")
+        val forPattern = Regex("""(?i)\bfor\s+([A-Za-z0-9][A-Za-z0-9 &'.@*/_-]{1,42}?)$stopLookahead""")
         val fromPattern = Regex("""(?i)\b(?:from|by)\s+([A-Za-z0-9][A-Za-z0-9 &'.@*/_-]{1,42}?)$stopLookahead""")
 
-        // For INFLOW ("credited to Bank A/c from Sender"), prefer from/by before to/at!
+        // For INFLOW ("credited to Bank A/c from Sender"), prefer from/by before to/at;
+        // for OUTFLOW, prefer to/at, then on (merchant/platform), then for, then from/by.
         val prepPatterns = if (direction == TransactionDirection.INFLOW) {
-            listOf(fromPattern, toPattern, onPattern)
+            listOf(fromPattern, toAtPattern, onPattern, forPattern)
         } else {
-            listOf(toPattern, onPattern, fromPattern)
+            listOf(toAtPattern, onPattern, forPattern, fromPattern)
         }
         for (pattern in prepPatterns) {
             for (match in pattern.findAll(withoutDateClauses)) {
@@ -467,10 +485,12 @@ object TransactionParser {
         if (candidate.length < 2) return null
         if (pureDateLikeRegex.matches(candidate)) return null
         if (lower.startsWith("a/c") || lower.startsWith("acct") || lower.startsWith("card ") || lower.startsWith("xx")) return null
+        if (lower.startsWith("your ") || lower.startsWith("my ") || lower.startsWith("this ") || lower.startsWith("that ")) return null
         if (ownAccountDescriptorRegex.containsMatchIn(candidate)) return null
         if (lower in setOf(
                 "upi", "neft", "imps", "rtgs", "card", "bank", "account", "your", "you",
-                "dear", "customer", "user", "rs", "inr", "check", "view", "details", "balance", "here"
+                "dear", "customer", "user", "rs", "inr", "check", "view", "details", "balance", "here",
+                "purchase", "order", "payment", "reward", "transaction", "txn", "claim", "cashback"
             )
         ) return null
         if (candidate.matches(Regex("""^[xX*#0-9\s/-]+$"""))) return null
@@ -570,6 +590,15 @@ object TransactionParser {
             if (month in 1..12 && day in 1..31) return buildNoonMillis(year, month - 1, day)
         }
 
+        // Day-month without year when explicitly prefixed with "on" (e.g. "On 16-07")
+        val dayMonthOnly = Regex("""\bon\s+(\d{1,2})[/-](\d{1,2})(?!\s*[/-]\d)\b""").find(lower)
+        if (dayMonthOnly != null) {
+            val day = dayMonthOnly.groupValues[1].toIntOrNull() ?: return null
+            val month = dayMonthOnly.groupValues[2].toIntOrNull() ?: return null
+            val year = Calendar.getInstance().get(Calendar.YEAR)
+            if (month in 1..12 && day in 1..31) return buildNoonMillis(year, month - 1, day)
+        }
+
         return null
     }
 
@@ -589,6 +618,7 @@ object TransactionParser {
         if (kind == TransactionKind.REFUND || kind == TransactionKind.REVERSAL) return "Refund"
         if (kind == TransactionKind.SALARY) return "Salary"
         for ((category, keywords) in categoryKeywords) {
+            if (category == "Cashback" && direction != TransactionDirection.INFLOW) continue
             if (keywords.any { textLower.contains(it) }) return category
         }
         return when (direction) {

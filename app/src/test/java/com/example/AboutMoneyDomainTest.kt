@@ -528,4 +528,156 @@ class AboutMoneyDomainTest {
             )
         )
     }
+
+    @Test
+    fun rewardWrappedPurchaseNotification_parsesAsOutflowMerchantAndDeduplicates() {
+        val now = 1_767_160_000_000L
+        val rewardNotif = "Good news! You've earned a reward. Your payment of ₹363.72 for your purchase on BookMyShow was successfully completed. Click here to claim your reward"
+
+        assertTrue(com.example.integrations.upi.UpiNotificationListenerService.looksLikeFinancialAlert(rewardNotif))
+        val parsed = TransactionParser.parseUpiOrAlertText(
+            rawText = rewardNotif,
+            notificationTimestampMillis = now
+        )
+        assertEquals(36372L, parsed.amountMinorUnits)
+        assertEquals(TransactionDirection.OUTFLOW, parsed.direction)
+        assertEquals(TransactionKind.EXPENSE, parsed.kind)
+        assertEquals(TransactionStatus.SUCCESS, parsed.status)
+        assertEquals("BookMyShow", parsed.counterparty)
+        assertEquals("Entertainment", parsed.category)
+
+        // Also handles variant without punctuation after "earned a reward"
+        val noPunct = "good news you've earned a reward your payment of ₹363.72 for your purchase on bookmyshow was successfully completed. click here to claim your reward"
+        val parsedNoPunct = TransactionParser.parseUpiOrAlertText(noPunct, notificationTimestampMillis = now)
+        assertEquals(36372L, parsedNoPunct.amountMinorUnits)
+        assertEquals(TransactionDirection.OUTFLOW, parsedNoPunct.direction)
+        assertEquals("bookmyshow", parsedNoPunct.counterparty)
+        assertEquals("Entertainment", parsedNoPunct.category)
+
+        // Deduplicates cleanly against the corresponding bank debit SMS
+        assertTrue(
+            DuplicateDetector.isLikelyDuplicate(
+                existingHash = "sms_hash",
+                existingAmount = 36372L,
+                existingCounterparty = "BookMyShow",
+                existingDateMillis = now - 15_000L,
+                newHash = DuplicateDetector.hashText(rewardNotif),
+                newAmount = parsed.amountMinorUnits,
+                newCounterparty = parsed.counterparty,
+                newDateMillis = parsed.dateMillis,
+                existingDirection = TransactionDirection.OUTFLOW.name,
+                newDirection = parsed.direction.name,
+                existingCardLastFour = "6479",
+                newCardLastFour = parsed.cardLastFour,
+                existingSource = "UPI_NOTIFICATION",
+                newSource = "UPI_NOTIFICATION"
+            )
+        )
+
+        // Pure promo reward teaser without completed payment must be ignored
+        val promoOnly = "Good news! You've earned a scratch card worth up to ₹500 on your next order. Click here to claim your reward"
+        assertFalse(com.example.integrations.upi.UpiNotificationListenerService.looksLikeFinancialAlert(promoOnly))
+    }
+
+    @Test
+    fun geminiAlertParser_shouldCheckWithAi_filtersNoise() {
+        assertFalse(com.example.integrations.ai.GeminiAlertParser.shouldCheckWithAi("ok"))
+        assertFalse(com.example.integrations.ai.GeminiAlertParser.shouldCheckWithAi("Hey how are you"))
+        assertTrue(com.example.integrations.ai.GeminiAlertParser.shouldCheckWithAi("Sent Rs.15.00 from HDFC Bank A/C *6479"))
+        assertTrue(com.example.integrations.ai.GeminiAlertParser.shouldCheckWithAi("CONGRATULATIONS! Claim your reward link"))
+    }
+
+    @Test
+    fun allEightScreenshots_remainingMessagesAndPromoRejections_workEndToEnd() {
+        // Img 3: SBI bare-amount 20.0 trf to RAJU RAM on 28Jul25
+        val sbiRaju = "Dear UPI user A/C X2414 debited by 20.0 on date 28Jul25 trf to RAJU RAM Refno 557530847548. If not u? call 1800111109. -SBI"
+        assertTrue(com.example.integrations.upi.UpiNotificationListenerService.looksLikeFinancialAlert(sbiRaju))
+        val pSbiRaju = TransactionParser.parseUpiOrAlertText(sbiRaju)
+        assertEquals(2000L, pSbiRaju.amountMinorUnits)
+        assertEquals("2414", pSbiRaju.cardLastFour)
+        assertEquals("RAJU RAM", pSbiRaju.counterparty)
+        assertEquals("2025-07", MoneyUtils.yearMonthOf(pSbiRaju.dateMillis!!))
+        assertEquals("557530847548", DuplicateDetector.extractReferenceId(sbiRaju))
+
+        // Img 4: JD-HDFCBK-S — Jose World (22/12/26) & MR SARAVANAMOORTHY MUNIRA (24/12/26)
+        val joseWorld = """
+            JD-HDFCBK-S — Sent Rs.170.00
+            From HDFC Bank A/C *6479
+            To Jose World
+            On 22/12/26
+            Ref 672200895554
+            Not You?
+            Call 18002586161/SMS BLOCK UPI to 7308080808
+        """.trimIndent()
+        val pJose = TransactionParser.parseUpiOrAlertText(DuplicateDetector.stripCarrierPrefix(joseWorld))
+        assertEquals(17000L, pJose.amountMinorUnits)
+        assertEquals("Jose World", pJose.counterparty)
+        assertEquals("6479", pJose.cardLastFour)
+        assertEquals("2026-12", MoneyUtils.yearMonthOf(pJose.dateMillis!!))
+
+        val dec24Saravana = """
+            Sent Rs.15.00
+            From HDFC Bank A/C *6479
+            To MR SARAVANAMOORTHY
+            MUNIRA
+            On 24/12/26
+            Ref 672431094049
+            Not You?
+            Call 18002586161/SMS BLOCK UPI to 7308080808
+        """.trimIndent()
+        val pDec24 = TransactionParser.parseUpiOrAlertText(dec24Saravana)
+        assertEquals(1500L, pDec24.amountMinorUnits)
+        assertEquals("672431094049", DuplicateDetector.extractReferenceId(dec24Saravana))
+
+        // Img 5: HDFCBK — Rs.2000 spent on HDFC Bank Card x3386 at SLN FUELS
+        val slnFuels = "Rs.2000 spent on HDFC Bank Card x3386 at SLN FUELS on 2024-07-15:14:36:45.Not U? To Block & Reissue Call 18002586161/SMS BLOCK CC 3386 to 7308080808"
+        assertTrue(com.example.integrations.upi.UpiNotificationListenerService.looksLikeFinancialAlert(slnFuels))
+        val pSln = TransactionParser.parseUpiOrAlertText(slnFuels)
+        assertEquals(200000L, pSln.amountMinorUnits)
+        assertEquals("3386", pSln.cardLastFour)
+        assertEquals("SLN FUELS", pSln.counterparty)
+        assertEquals("Fuel", pSln.category)
+        assertEquals("2024-07", MoneyUtils.yearMonthOf(pSln.dateMillis!!))
+
+        // Img 5: HDFCBK — Amt Sent Rs.100.00 / To SAVAD P K / On 16-07 (yearless date)
+        val savad = """
+            Amt Sent Rs.100.00
+            From HDFC Bank A/C *6479
+            To SAVAD P K
+            On 16-07
+            Ref 419890103654
+            Not You? Call 18002586161/SMS BLOCK UPI to 7308080808
+        """.trimIndent()
+        assertTrue(com.example.integrations.upi.UpiNotificationListenerService.looksLikeFinancialAlert(savad))
+        val pSavad = TransactionParser.parseUpiOrAlertText(savad)
+        assertEquals(10000L, pSavad.amountMinorUnits)
+        assertEquals("6479", pSavad.cardLastFour)
+        assertEquals("SAVAD P K", pSavad.counterparty)
+        assertEquals("419890103654", DuplicateDetector.extractReferenceId(savad))
+        assertNotNull(pSavad.dateMillis)
+        val calSavad = java.util.Calendar.getInstance().apply { timeInMillis = pSavad.dateMillis!! }
+        assertEquals(java.util.Calendar.JULY, calSavad.get(java.util.Calendar.MONTH))
+        assertEquals(16, calSavad.get(java.util.Calendar.DAY_OF_MONTH))
+
+        // Img 7: OTP must be rejected even with INR amount & HDFC Bank card ending 3386
+        val linkOtp = "OTP is 596423 for txn of INR 1230.75 at LINK-COM* O on HDFC Bank card ending 3386. Valid till  09:08. Do not share OTP for security reasons"
+        assertFalse(com.example.integrations.upi.UpiNotificationListenerService.looksLikeFinancialAlert(linkOtp))
+
+        // Img 6: JM-HDFCBN-P promotional messages must be rejected both by DLT -P header AND body rules
+        val hdfcLimitPromo = "Enjoy seamless spending with HDFC Bank. FREE limit increase from Rs 80000 to Rs 96000. Tap: https://1.hdfc.bank.in/HDFCBK/s/LEv1od87"
+        assertTrue(com.example.integrations.upi.UpiNotificationListenerService.isPromotionalSenderHeader("JM-HDFCBN-P — $hdfcLimitPromo"))
+        assertFalse(com.example.integrations.upi.UpiNotificationListenerService.isPromotionalSenderHeader("JM-HDFCBK-S — Credit Alert! Rs.10.00 credited"))
+        assertFalse(com.example.integrations.upi.UpiNotificationListenerService.looksLikeFinancialAlert(hdfcLimitPromo))
+
+        val rupayPromo = "Celebrate Festive Treats with the Lifetime FREE HDFC Bank UPI RuPay Credit Card. Rs.500 benefits + up to 3% CashPoints: https://1.hdfc.bank.in/HDFCBK/s/EAKImJbo"
+        assertFalse(com.example.integrations.upi.UpiNotificationListenerService.looksLikeFinancialAlert(rupayPromo))
+
+        val instaLoanPromo = "Your HDFC Bank Insta Loan on Credit Card offer got better! Processing Fee now just Rs.199. https://1.hdfc.bank.in/HDFCBK/s/x8AgKOBa T&C"
+        assertFalse(com.example.integrations.upi.UpiNotificationListenerService.looksLikeFinancialAlert(instaLoanPromo))
+
+        // Img 8: AT-650001-P Airtel recharge offer must be rejected by both DLT -P header AND body rules
+        val airtelPromo = "Offer for 9944XXX679 ! Recharge with Rs. 399 & get unlimited calls, Unlimited 4G + 5G data on all handsets & 100 SMS/day, for 28 days. Recharge on Airtel Thanks App with ZERO CONVENIENCE FEE i.airtel.in/AirRech"
+        assertTrue(com.example.integrations.upi.UpiNotificationListenerService.isPromotionalSenderHeader("AT-650001-P — $airtelPromo"))
+        assertFalse(com.example.integrations.upi.UpiNotificationListenerService.looksLikeFinancialAlert(airtelPromo))
+    }
 }

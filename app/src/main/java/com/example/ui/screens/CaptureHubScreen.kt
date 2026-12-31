@@ -70,6 +70,7 @@ import com.example.R
 import com.example.data.local.TransactionEntity
 import com.example.domain.model.ParsedCandidate
 import com.example.domain.money.MoneyUtils
+import com.example.integrations.ai.AiAlertUiState
 import com.example.integrations.upi.UpiNotificationListenerService
 import com.example.integrations.voice.VoiceUiState
 import com.example.ui.MainUiState
@@ -469,35 +470,232 @@ fun CaptureHubScreen(
                             modifier = Modifier.fillMaxWidth()
                         ) {
                             Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                                Text("Paste or Test Payment Alert", style = MaterialTheme.typography.titleMedium)
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Text("Paste or Test SMS & Alert", style = MaterialTheme.typography.titleMedium)
+                                    Surface(
+                                        shape = RoundedCornerShape(10.dp),
+                                        color = if (uiState.preferences.aiSmsParserEnabled) {
+                                            sem.inflowContainer
+                                        } else {
+                                            MaterialTheme.colorScheme.surfaceVariant
+                                        }
+                                    ) {
+                                        Text(
+                                            text = if (uiState.preferences.aiSmsParserEnabled) "AI Smart Filter On" else "Offline Rules",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = if (uiState.preferences.aiSmsParserEnabled) {
+                                                sem.onInflowContainer
+                                            } else {
+                                                MaterialTheme.colorScheme.onSurfaceVariant
+                                            },
+                                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+                                        )
+                                    }
+                                }
                                 OutlinedTextField(
                                     value = alertTextInput,
                                     onValueChange = { alertTextInput = it },
-                                    label = { Text("Paste bank card, SMS, or UPI payment alert") },
+                                    label = { Text("Paste bank card, SMS, UPI alert, or suspected spam") },
                                     minLines = 3,
                                     modifier = Modifier
                                         .fillMaxWidth()
                                         .testTag("alert_paste_input")
                                 )
+                                var selectedPresetLabel by remember { mutableStateOf<String?>(null) }
+                                Text(
+                                    "Quick Test Presets",
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                                val presets = remember {
+                                    listOf(
+                                        Triple(
+                                            "HDFC UPI",
+                                            "Sent Rs.117.00\nFrom HDFC Bank A/C *6479\nTo Zepto\nOn 24/12/26\nRef 672410233597\nNot You?\nCall 18002586161/SMS BLOCK UPI to 7308080808",
+                                            "preset_hdfc_upi"
+                                        ),
+                                        Triple(
+                                            "ICICI Card",
+                                            "INR 733.00 spent using ICICI Bank Card XX2006 on 25-Dec-26 on AMAZON PAY IN E. Avl Limit: INR 1,06,405.00. If not you, call 1800 2662/SMS BLOCK 2006 to 9215676766.",
+                                            "preset_icici_card"
+                                        ),
+                                        Triple(
+                                            "SBI UPI",
+                                            "Dear UPI user A/C X2414 debited by 6610.62 on date 24Dec26 trf to Agodacom Refno 008882553246 If not u? call-1800111109 for other services-18001234-SBI",
+                                            "preset_sbi_upi"
+                                        ),
+                                        Triple(
+                                            "Credit VPA",
+                                            "Credit Alert!\nRs.10.00 credited to HDFC Bank A/c XX6479 on 30-12-26 from VPA *ha95@okaxis (UPI 291501650112)",
+                                            "preset_credit_vpa"
+                                        ),
+                                        Triple(
+                                            "HDFC Card",
+                                            "Rs.2000 spent on HDFC Bank Card x3386 at SLN FUELS on 2024-07-15:14:36:45.Not U? To Block & Reissue Call 18002586161/SMS BLOCK CC 3386 to 7308080808",
+                                            "preset_hdfc_card"
+                                        ),
+                                        Triple(
+                                            "Short Date UPI",
+                                            "Amt Sent Rs.100.00\nFrom HDFC Bank A/C *6479\nTo SAVAD P K\nOn 16-07\nRef 419890103654\nNot You? Call 18002586161/SMS BLOCK UPI to 7308080808",
+                                            "preset_hdfc_short_date"
+                                        ),
+                                        Triple(
+                                            "Reward Pay",
+                                            "Good news! You've earned a reward. Your payment of ₹363.72 for your purchase on BookMyShow was successfully completed. Click here to claim your reward",
+                                            "preset_reward_pay"
+                                        ),
+                                        Triple(
+                                            "Bank OTP",
+                                            "OTP is 596423 for txn of INR 1230.75 at LINK-COM* O on HDFC Bank card ending 3386. Valid till  09:08. Do not share OTP for security reasons",
+                                            "preset_bank_otp"
+                                        ),
+                                        Triple(
+                                            "Mandate Cancel",
+                                            "Your UPI-Mandate is successfully cancelled towards AWS India for 15000.00 from A/c No.XXXXXX2414. UMN:d3e6701c41ae44d9b7dad486be76d01f@axisb -SBI",
+                                            "preset_mandate_cancel"
+                                        ),
+                                        Triple(
+                                            "HDFC Offer",
+                                            "JM-HDFCBN-P — Enjoy seamless spending with HDFC Bank. FREE limit increase from Rs 80000 to Rs 96000. Tap: https://1.hdfc.bank.in/HDFCBK/s/LEv1od87",
+                                            "preset_hdfc_offer"
+                                        ),
+                                        Triple(
+                                            "Airtel Offer",
+                                            "AT-650001-P — Offer for 9944XXX679 ! Recharge with Rs. 399 & get unlimited calls, Unlimited 4G + 5G data on all handsets & 100 SMS/day, for 28 days. Recharge on Airtel Thanks App with ZERO CONVENIENCE FEE i.airtel.in/AirRech",
+                                            "preset_airtel_offer"
+                                        )
+                                    )
+                                }
+                                LazyRow(
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                    modifier = Modifier.fillMaxWidth()
+                                ) {
+                                    items(presets, key = { it.third }) { (label, sampleText, tag) ->
+                                        FilterChip(
+                                            selected = selectedPresetLabel == label,
+                                            onClick = {
+                                                selectedPresetLabel = label
+                                                alertTextInput = sampleText
+                                                if (uiState.preferences.aiSmsParserEnabled) {
+                                                    viewModel.analyzeAlertWithAi(sampleText, ingestIfTransaction = false)
+                                                } else {
+                                                    viewModel.parseAlertText(sampleText)
+                                                }
+                                            },
+                                            label = { Text(label, maxLines = 1) },
+                                            modifier = Modifier.testTag(tag)
+                                        )
+                                    }
+                                }
                                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
-                                    OutlinedButton(
-                                        onClick = {
-                                            val sample = "INR 504.00 spent using ICICI Bank Card XX2006 on 30-Dec-26 on AMAZON PAY IN E. Avl Limit: INR 1,05,901.00. If not you, call 1800 2662/SMS BLOCK 2006 to 9215676766."
-                                            alertTextInput = sample
-                                            viewModel.parseAlertText(sample)
-                                        },
-                                        modifier = Modifier.weight(1f)
-                                    ) { Text("Load card SMS") }
+                                    if (uiState.preferences.aiSmsParserEnabled) {
+                                        OutlinedButton(
+                                            onClick = { viewModel.analyzeAlertWithAi(alertTextInput, ingestIfTransaction = false) },
+                                            enabled = alertTextInput.isNotBlank() && uiState.aiAlertState !is AiAlertUiState.Loading,
+                                            modifier = Modifier
+                                                .weight(1f)
+                                                .testTag("alert_ai_preview_button")
+                                        ) {
+                                            Text("Preview (AI)", maxLines = 1)
+                                        }
+                                    }
                                     Button(
                                         onClick = { viewModel.ingestAlertAsDraft(alertTextInput) },
-                                        enabled = alertTextInput.isNotBlank(),
+                                        enabled = alertTextInput.isNotBlank() && uiState.aiAlertState !is AiAlertUiState.Loading,
                                         modifier = Modifier
                                             .weight(1f)
                                             .testTag("alert_ingest_button")
                                     ) {
-                                        Text(if (uiState.preferences.autoSaveHighConfidenceUpi) "Parse & Add" else "Parse & Queue")
+                                        Text(
+                                            when {
+                                                uiState.preferences.aiSmsParserEnabled && uiState.preferences.autoSaveHighConfidenceUpi -> "Verify & Add"
+                                                uiState.preferences.aiSmsParserEnabled -> "Verify & Queue"
+                                                uiState.preferences.autoSaveHighConfidenceUpi -> "Parse & Add"
+                                                else -> "Parse & Queue"
+                                            },
+                                            maxLines = 1
+                                        )
                                     }
                                 }
+
+                                when (val aiState = uiState.aiAlertState) {
+                                    AiAlertUiState.Idle -> Unit
+                                    AiAlertUiState.Loading -> {
+                                        Row(
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(10.dp),
+                                            modifier = Modifier.padding(top = 4.dp)
+                                        ) {
+                                            CircularProgressIndicator(modifier = Modifier.size(18.dp), strokeWidth = 2.dp)
+                                            Text(
+                                                "Analyzing message with Gemini AI...",
+                                                style = MaterialTheme.typography.bodySmall,
+                                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                                            )
+                                        }
+                                    }
+                                    is AiAlertUiState.Success -> {
+                                        val isTxn = aiState.analysis.classification.isTransaction
+                                        Surface(
+                                            shape = RoundedCornerShape(12.dp),
+                                            color = if (isTxn) sem.inflowContainer else sem.outflowContainer,
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .testTag("ai_verdict_card")
+                                        ) {
+                                            Column(
+                                                modifier = Modifier.padding(12.dp),
+                                                verticalArrangement = Arrangement.spacedBy(4.dp)
+                                            ) {
+                                                Text(
+                                                    text = if (isTxn) {
+                                                        "AI Verified: ${aiState.analysis.classification.label}"
+                                                    } else {
+                                                        "Blocked by AI: ${aiState.analysis.classification.label}"
+                                                    },
+                                                    style = MaterialTheme.typography.labelLarge,
+                                                    color = if (isTxn) sem.onInflowContainer else sem.onOutflowContainer
+                                                )
+                                                Text(
+                                                    text = aiState.analysis.reason,
+                                                    style = MaterialTheme.typography.bodySmall,
+                                                    color = if (isTxn) sem.onInflowContainer else sem.onOutflowContainer
+                                                )
+                                            }
+                                        }
+                                    }
+                                    is AiAlertUiState.Error -> {
+                                        Surface(
+                                            shape = RoundedCornerShape(12.dp),
+                                            color = sem.outflowContainer,
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .testTag("ai_error_card")
+                                        ) {
+                                            Column(
+                                                modifier = Modifier.padding(12.dp),
+                                                verticalArrangement = Arrangement.spacedBy(6.dp)
+                                            ) {
+                                                Text(
+                                                    text = aiState.message,
+                                                    style = MaterialTheme.typography.bodySmall,
+                                                    color = sem.onOutflowContainer
+                                                )
+                                                OutlinedButton(
+                                                    onClick = { viewModel.ingestAlertOfflineRulesOnly(alertTextInput) },
+                                                    enabled = alertTextInput.isNotBlank()
+                                                ) {
+                                                    Text("Use Offline Rule Parser")
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+
                                 if (uiState.alertDuplicateWarning != null) {
                                     Text(uiState.alertDuplicateWarning, style = MaterialTheme.typography.bodySmall, color = sem.caution)
                                 }
@@ -592,8 +790,22 @@ fun CaptureHubScreen(
                                 modifier = Modifier.fillMaxWidth()
                             ) {
                                 Row(modifier = Modifier.padding(12.dp), verticalAlignment = Alignment.CenterVertically) {
-                                    Column(modifier = Modifier.weight(1f)) {
+                                    Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                                         Text("${rec.sourceType.shortLabel} • ${rec.reviewState.label}", style = MaterialTheme.typography.labelLarge)
+                                        if (!rec.fileName.isNullOrBlank()) {
+                                            Text(
+                                                "App: ${rec.fileName}",
+                                                style = MaterialTheme.typography.labelSmall,
+                                                color = MaterialTheme.colorScheme.primary
+                                            )
+                                        }
+                                        if (rec.parsedCounterparty?.startsWith("Filtered (") == true) {
+                                            Text(
+                                                rec.parsedCounterparty,
+                                                style = MaterialTheme.typography.labelSmall,
+                                                color = sem.outflow
+                                            )
+                                        }
                                         Text(rec.rawText.take(120), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                                     }
                                     IconButton(onClick = { viewModel.deleteIntakeRecord(rec.id) }) {

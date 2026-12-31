@@ -1,6 +1,8 @@
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
 
+    <!-- Network access for Firebase AI Logic (Gemini SMS/alert parsing) and App Check -->
+    <uses-permission android:name="android.permission.INTERNET" />
     <!-- Optional runtime permission solely for voice transaction dictation -->
     <uses-permission android:name="android.permission.RECORD_AUDIO" />
     <!-- Optional vibration feedback for keypad / voice capture -->

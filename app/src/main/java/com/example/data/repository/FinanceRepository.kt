@@ -139,10 +139,12 @@ class FinanceRepository(
         fileName: String? = null,
         forceDraft: Boolean = false,
         checkDuplicates: Boolean = true,
-        redactSensitiveText: Boolean = true
+        redactSensitiveText: Boolean = true,
+        overrideRefId: String? = null
     ): IntakeOutcome = intakeMutex.withLock {
         val textHash = DuplicateDetector.hashText(candidate.rawText)
-        val rawRefId = DuplicateDetector.extractReferenceId(candidate.rawText)
+        val rawRefId = overrideRefId?.takeIf { it.isNotBlank() }
+            ?: DuplicateDetector.extractReferenceId(candidate.rawText)
         val packedSourceRef = DuplicateDetector.packSourceReference(textHash, rawRefId)
         val allTxns = if (checkDuplicates) txnDao.getAllSnapshot() else emptyList()
         val existingByHash = if (checkDuplicates) intakeDao.findByHash(textHash) else null
@@ -240,6 +242,30 @@ class FinanceRepository(
             isDuplicate = isDup,
             duplicateOfTxnId = dupId
         )
+    }
+
+    suspend fun recordFilteredAlert(
+        rawText: String,
+        classificationLabel: String,
+        reason: String,
+        fileName: String? = null,
+        source: TransactionSource = TransactionSource.UPI_NOTIFICATION,
+        redactSensitiveText: Boolean = true
+    ) = intakeMutex.withLock {
+        val textHash = DuplicateDetector.hashText(rawText)
+        val storedRawText = if (redactSensitiveText) redactSensitiveAlertDetails(rawText) else rawText
+        val record = IntakeRecordEntity(
+            sourceType = source,
+            fileName = fileName,
+            rawText = storedRawText,
+            parsedCounterparty = "Filtered ($classificationLabel): $reason",
+            parsedAmountMinorUnits = null,
+            confidence = ParseConfidence.HIGH,
+            reviewState = ReviewState.DISMISSED,
+            duplicateOfTxnId = null,
+            textHash = textHash
+        )
+        intakeDao.upsert(record)
     }
 
     suspend fun commitNewTransactionFromCandidate(

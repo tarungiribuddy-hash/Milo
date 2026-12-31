@@ -260,6 +260,24 @@ fun SettingsScreen(
                         verticalAlignment = Alignment.CenterVertically
                     ) {
                         Column(modifier = Modifier.weight(1f)) {
+                            Text("AI SMS & Spam Analyzer", style = MaterialTheme.typography.bodyMedium)
+                            Text(
+                                "Uses Gemini via Firebase AI to classify spam, OTPs & promos and parse complex bank alerts (with offline rule fallback)",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                        Switch(
+                            checked = prefs.aiSmsParserEnabled,
+                            onCheckedChange = { viewModel.setAiSmsParserEnabled(it) }
+                        )
+                    }
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
                             Text("Duplicate detection", style = MaterialTheme.typography.bodyMedium)
                             Text(
                                 "Prevents double-counting matching alerts",

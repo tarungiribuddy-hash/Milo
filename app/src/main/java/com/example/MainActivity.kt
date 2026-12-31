@@ -13,6 +13,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.domain.model.ThemeMode
+import com.example.integrations.ai.configureAppCheck
 import com.example.integrations.notifications.EXTRA_REPORT_PERIOD
 import com.example.ui.AboutMoneyRoot
 import com.example.ui.MainViewModel
@@ -27,6 +28,7 @@ class MainActivity : FragmentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        configureAppCheck(this, intent)
         enableEdgeToEdge()
         widgetDestination.value = intent?.getStringExtra(EXTRA_WIDGET_DEST)
         reportPeriodDeepLink.value = intent?.getStringExtra(EXTRA_REPORT_PERIOD)
