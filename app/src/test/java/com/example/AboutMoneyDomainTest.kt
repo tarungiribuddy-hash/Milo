@@ -441,4 +441,91 @@ class AboutMoneyDomainTest {
             )
         )
     }
+
+    @Test
+    fun dec31HdfcSms_parsesDistinctFromDec25AndCustomSmsTrustWorks() {
+        val dec25Sms = """
+            Sent Rs.15.00
+            From HDFC Bank A/C *6479
+            To MR SARAVANAMOORTHY
+            MUNIRA
+            On 25/12/26
+            Ref 008897533028
+            Not You?
+            Call 18002586161/SMS BLOCK UPI to 7308080808
+        """.trimIndent()
+        val dec31Sms = """
+            Sent Rs.15.00
+            From HDFC Bank A/C *6479
+            To MR SARAVANAMOORTHY MUNIRA
+            On 31/12/26
+            Ref 673119151446
+            Not You?
+            Call 18002586161/SMS BLOCK UPI to 7308080808
+        """.trimIndent()
+
+        val p25 = TransactionParser.parseUpiOrAlertText(dec25Sms)
+        val p31 = TransactionParser.parseUpiOrAlertText(dec31Sms)
+
+        assertEquals(1500L, p31.amountMinorUnits)
+        assertEquals("6479", p31.cardLastFour)
+        assertEquals("MR SARAVANAMOORTHY MUNIRA", p31.counterparty)
+        assertEquals("2026-12", MoneyUtils.yearMonthOf(p31.dateMillis!!))
+        val ref25 = DuplicateDetector.extractReferenceId(dec25Sms)
+        val ref31 = DuplicateDetector.extractReferenceId(dec31Sms)
+        assertEquals("673119151446", ref31)
+
+        assertFalse(
+            DuplicateDetector.isLikelyDuplicate(
+                existingHash = DuplicateDetector.packSourceReference(DuplicateDetector.hashText(dec25Sms), ref25),
+                existingAmount = p25.amountMinorUnits!!,
+                existingCounterparty = p25.counterparty,
+                existingDateMillis = p25.dateMillis,
+                newHash = DuplicateDetector.packSourceReference(DuplicateDetector.hashText(dec31Sms), ref31),
+                newAmount = p31.amountMinorUnits,
+                newCounterparty = p31.counterparty,
+                newDateMillis = p31.dateMillis,
+                existingDirection = p25.direction.name,
+                newDirection = p31.direction.name,
+                existingCardLastFour = p25.cardLastFour,
+                newCardLastFour = p31.cardLastFour
+            )
+        )
+
+        val customPkg = "com.custom.mymsgs"
+        assertFalse(com.example.integrations.upi.UpiNotificationListenerService.isTrustedSourcePackage(customPkg))
+        assertFalse(com.example.integrations.upi.UpiNotificationListenerService.isSmsPackage(customPkg))
+
+        assertTrue(
+            com.example.integrations.upi.UpiNotificationListenerService.isTrustedSourcePackage(
+                packageName = customPkg,
+                defaultSmsPackage = customPkg
+            )
+        )
+        assertTrue(
+            com.example.integrations.upi.UpiNotificationListenerService.isSmsPackage(
+                packageName = customPkg,
+                defaultSmsPackage = customPkg
+            )
+        )
+        assertTrue(
+            com.example.integrations.upi.UpiNotificationListenerService.isTrustedSourcePackage(
+                packageName = customPkg,
+                customTrustedPackages = setOf(customPkg)
+            )
+        )
+        assertTrue(
+            com.example.integrations.upi.UpiNotificationListenerService.isSmsPackage(
+                packageName = customPkg,
+                customTrustedPackages = setOf(customPkg)
+            )
+        )
+        // Chat apps stay blocked even if passed in customTrustedPackages
+        assertFalse(
+            com.example.integrations.upi.UpiNotificationListenerService.isTrustedSourcePackage(
+                packageName = "com.whatsapp",
+                customTrustedPackages = setOf("com.whatsapp")
+            )
+        )
+    }
 }

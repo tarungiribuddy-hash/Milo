@@ -12,10 +12,14 @@
     <!-- Optional biometric fingerprint/face unlock alongside 4-digit PIN -->
     <uses-permission android:name="android.permission.USE_BIOMETRIC" />
 
-    <!-- Explicitly declare speech recognition intent query for Android 11+ -->
+    <!-- Explicitly declare speech recognition & SMS app queries for Android 11+ -->
     <queries>
         <intent>
             <action android:name="android.speech.RecognitionService" />
+        </intent>
+        <intent>
+            <action android:name="android.intent.action.SENDTO" />
+            <data android:scheme="smsto" />
         </intent>
     </queries>
 

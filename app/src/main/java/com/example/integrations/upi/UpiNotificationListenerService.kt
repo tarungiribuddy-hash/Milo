@@ -4,7 +4,12 @@ import android.app.Notification
 import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
+import android.net.Uri
+import android.os.Build
+import android.os.Bundle
 import android.provider.Settings
+import android.provider.Telephony
 import android.service.notification.NotificationListenerService
 import android.service.notification.StatusBarNotification
 import com.example.AboutMoneyApp
@@ -15,16 +20,19 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 
 /**
  * Native UPI / Bank / SMS notification listener.
  * Always requires explicit user opt-in in Android Settings -> Notification Access.
+ * - Automatically trusts the phone's currently configured Default SMS app (including custom SMS apps).
+ * - Supports MessagingStyle (EXTRA_MESSAGES), InboxStyle (EXTRA_TEXT_LINES), BigTextStyle, and standard notifications.
  * - Ignores group summaries, ongoing banners, and short-term duplicate re-posts.
- * - Strips messaging-app sender/count wrappers before parsing and hashing.
- * - Optionally restricts processing to known SMS, UPI, and bank packages (blocking chat spoofing).
- * - Processes strictly on-device and respects raw-text redaction & duplicate checks.
+ * - Optionally restricts processing to known/default/user-approved SMS, UPI, and bank packages (blocking chat spoofing).
  */
 class UpiNotificationListenerService : NotificationListenerService() {
 
@@ -40,35 +48,42 @@ class UpiNotificationListenerService : NotificationListenerService() {
         if ((notification.flags and Notification.FLAG_GROUP_SUMMARY) != 0) return
 
         val extras = notification.extras ?: return
-        val title = extras.getCharSequence(Notification.EXTRA_TITLE)?.toString().orEmpty()
-        val bigText = extras.getCharSequence(Notification.EXTRA_BIG_TEXT)?.toString()
-        val bodyText = bigText?.takeIf { it.isNotBlank() }
-            ?: extras.getCharSequence(Notification.EXTRA_TEXT)?.toString()
-            ?: return
+        val (title, bodyText) = extractTitleAndBody(extras) ?: return
+
         val pkg = sbn.packageName.orEmpty()
-        val rawCombined = if (title.isNotBlank() && !bodyText.contains(title, ignoreCase = true)) {
-            "$title — $bodyText"
-        } else {
-            bodyText
-        }
-        val preferredText = if (isSmsPackage(pkg) && looksLikeFinancialAlert(bodyText)) {
-            bodyText
-        } else {
-            rawCombined
-        }
-        val cleanedText = DuplicateDetector.stripCarrierPrefix(preferredText)
-        if (!looksLikeFinancialAlert(cleanedText)) return
-
-        val bodyHash = DuplicateDetector.hashText(cleanedText)
-        val notifKey = "$pkg:$bodyHash"
-        if (isRecentlyProcessed(notifKey, sbn.postTime)) return
-
         val app = application as? AboutMoneyApp ?: return
+
         scope.launch {
             val prefs = app.container.preferencesManager.preferencesFlow.first()
-            if (prefs.restrictNotificationsToTrustedApps && !isTrustedSourcePackage(pkg)) {
+            val defaultSmsPkg = getDefaultSmsPackage(this@UpiNotificationListenerService)
+            val isSms = isSmsPackage(pkg, defaultSmsPkg, prefs.customTrustedPackages)
+
+            val rawCombined = if (title.isNotBlank() && !bodyText.contains(title, ignoreCase = true)) {
+                "$title — $bodyText"
+            } else {
+                bodyText
+            }
+            val preferredText = if (isSms && looksLikeFinancialAlert(bodyText)) {
+                bodyText
+            } else {
+                rawCombined
+            }
+            val cleanedText = DuplicateDetector.stripCarrierPrefix(preferredText)
+            if (!looksLikeFinancialAlert(cleanedText)) return@launch
+
+            if (prefs.restrictNotificationsToTrustedApps &&
+                !isTrustedSourcePackage(pkg, defaultSmsPkg, prefs.customTrustedPackages)
+            ) {
+                if (pkg.isNotBlank() && pkg !in blockedChatPackages) {
+                    recordBlockedAlertPackage(pkg)
+                }
                 return@launch
             }
+
+            val bodyHash = DuplicateDetector.hashText(cleanedText)
+            val notifKey = "$pkg:$bodyHash"
+            if (isRecentlyProcessed(notifKey, sbn.postTime)) return@launch
+
             val candidate = TransactionParser.parseUpiOrAlertText(
                 rawText = cleanedText,
                 source = TransactionSource.UPI_NOTIFICATION,
@@ -93,6 +108,66 @@ class UpiNotificationListenerService : NotificationListenerService() {
     }
 
     companion object {
+        private val _recentBlockedAlertPackages = MutableStateFlow<List<String>>(emptyList())
+        val recentBlockedAlertPackages: StateFlow<List<String>> = _recentBlockedAlertPackages.asStateFlow()
+
+        private fun recordBlockedAlertPackage(pkg: String) {
+            val current = _recentBlockedAlertPackages.value
+            if (pkg !in current) {
+                _recentBlockedAlertPackages.value = (listOf(pkg) + current).take(5)
+            }
+        }
+
+        fun dismissBlockedAlertPackage(pkg: String) {
+            _recentBlockedAlertPackages.value = _recentBlockedAlertPackages.value.filterNot { it == pkg }
+        }
+
+        fun extractTitleAndBody(extras: Bundle): Pair<String, String>? {
+            val title = (extras.getCharSequence(Notification.EXTRA_TITLE)
+                ?: extras.getCharSequence(Notification.EXTRA_CONVERSATION_TITLE))
+                ?.toString().orEmpty()
+
+            val bigText = extras.getCharSequence(Notification.EXTRA_BIG_TEXT)?.toString()?.takeIf { it.isNotBlank() }
+
+            // Handle MessagingStyle notifications used by many custom & modern SMS apps
+            val messagingText = runCatching {
+                val parcelables = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                    extras.getParcelableArray(Notification.EXTRA_MESSAGES, Bundle::class.java)
+                } else {
+                    @Suppress("DEPRECATION")
+                    extras.getParcelableArray(Notification.EXTRA_MESSAGES)
+                }
+                parcelables?.mapNotNull { item ->
+                    val b = item as? Bundle ?: return@mapNotNull null
+                    val msgText = b.getCharSequence("text")?.toString()?.trim()?.takeIf { it.isNotBlank() }
+                        ?: return@mapNotNull null
+                    val sender = b.getCharSequence("sender")?.toString()?.trim()?.takeIf { it.isNotBlank() }
+                    if (sender != null && !msgText.contains(sender, ignoreCase = true) && looksLikeFinancialAlert(msgText)) {
+                        msgText
+                    } else if (sender != null && !msgText.contains(sender, ignoreCase = true)) {
+                        "$sender — $msgText"
+                    } else {
+                        msgText
+                    }
+                }?.lastOrNull()
+            }.getOrNull()
+
+            val inboxLines = extras.getCharSequenceArray(Notification.EXTRA_TEXT_LINES)
+                ?.mapNotNull { it?.toString()?.trim()?.takeIf { s -> s.isNotBlank() } }
+                ?: emptyList()
+            val lastFinancialLine = inboxLines.lastOrNull { looksLikeFinancialAlert(it) } ?: inboxLines.lastOrNull()
+
+            val standardText = extras.getCharSequence(Notification.EXTRA_TEXT)?.toString()?.takeIf { it.isNotBlank() }
+
+            val candidates = listOfNotNull(bigText, messagingText, lastFinancialLine, standardText)
+            if (candidates.isEmpty()) return null
+
+            val body = candidates.firstOrNull { looksLikeFinancialAlert(it) }
+                ?: candidates.maxByOrNull { it.length }
+                ?: return null
+            return title to body
+        }
+
         private val financialKeywords = listOf(
             "upi", "debited", "credited", "paid", "spent", "charged", "deducted",
             "withdrawn", "purchase", "purchased", "sent rs", "sent ₹", "sent inr",
@@ -125,6 +200,8 @@ class UpiNotificationListenerService : NotificationListenerService() {
             "com.oneplus.mms",
             "com.xiaomi.mms",
             "com.coloros.mms",
+            "com.microsoft.android.smsorganizer", // Microsoft SMS Organizer
+            "org.thoughtcrime.securesms",
             "com.google.android.apps.nbu.paisa.user", // Google Pay
             "com.phonepe.app",
             "net.one97.paytm",
@@ -152,15 +229,63 @@ class UpiNotificationListenerService : NotificationListenerService() {
             "com.android.mms",
             "com.oneplus.mms",
             "com.xiaomi.mms",
-            "com.coloros.mms"
+            "com.coloros.mms",
+            "com.microsoft.android.smsorganizer"
         )
 
-        fun isSmsPackage(packageName: String): Boolean =
-            smsPackagePrefixes.any { prefix -> packageName.startsWith(prefix, ignoreCase = true) }
+        fun getDefaultSmsPackage(context: Context): String? =
+            runCatching { Telephony.Sms.getDefaultSmsPackage(context) }.getOrNull()
 
-        fun isTrustedSourcePackage(packageName: String): Boolean {
+        fun queryInstalledSmsPackages(context: Context): List<Pair<String, String>> {
+            val pm = context.packageManager
+            val intent = Intent(Intent.ACTION_SENDTO, Uri.parse("smsto:"))
+            val resolved = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                pm.queryIntentActivities(intent, PackageManager.ResolveInfoFlags.of(0L))
+            } else {
+                @Suppress("DEPRECATION")
+                pm.queryIntentActivities(intent, 0)
+            }
+            return resolved.mapNotNull { info ->
+                val pkg = info.activityInfo?.packageName ?: return@mapNotNull null
+                if (pkg == context.packageName || pkg in blockedChatPackages) return@mapNotNull null
+                val label = info.loadLabel(pm)?.toString()?.takeIf { it.isNotBlank() } ?: pkg
+                pkg to label
+            }.distinctBy { it.first }
+        }
+
+        fun resolveAppLabel(context: Context, pkg: String): String {
+            return runCatching {
+                val pm = context.packageManager
+                val appInfo = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                    pm.getApplicationInfo(pkg, PackageManager.ApplicationInfoFlags.of(0L))
+                } else {
+                    @Suppress("DEPRECATION")
+                    pm.getApplicationInfo(pkg, 0)
+                }
+                pm.getApplicationLabel(appInfo).toString()
+            }.getOrDefault(pkg)
+        }
+
+        fun isSmsPackage(
+            packageName: String,
+            defaultSmsPackage: String? = null,
+            customTrustedPackages: Set<String> = emptySet()
+        ): Boolean {
+            if (packageName.isBlank()) return false
+            if (!defaultSmsPackage.isNullOrBlank() && packageName == defaultSmsPackage) return true
+            if (packageName in customTrustedPackages) return true
+            return smsPackagePrefixes.any { prefix -> packageName.startsWith(prefix, ignoreCase = true) }
+        }
+
+        fun isTrustedSourcePackage(
+            packageName: String,
+            defaultSmsPackage: String? = null,
+            customTrustedPackages: Set<String> = emptySet()
+        ): Boolean {
             if (packageName.isBlank()) return false
             if (packageName in blockedChatPackages) return false
+            if (!defaultSmsPackage.isNullOrBlank() && packageName == defaultSmsPackage) return true
+            if (packageName in customTrustedPackages) return true
             return trustedPackagePrefixes.any { prefix -> packageName.startsWith(prefix, ignoreCase = true) }
         }
 

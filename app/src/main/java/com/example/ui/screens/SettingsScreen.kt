@@ -23,9 +23,11 @@ import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
 import androidx.compose.material.icons.filled.AccountBalance
@@ -69,13 +71,17 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import android.Manifest
 import android.os.Build
+import androidx.compose.material.icons.filled.Add
+import androidx.compose.material.icons.filled.Close
 import androidx.compose.material3.OutlinedButton
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.domain.model.CurrencyOption
 import com.example.domain.model.ThemeMode
 import com.example.integrations.icons.AppIconOption
 import com.example.integrations.notifications.ReportNotificationHelper
 import com.example.integrations.notifications.ReportPeriod
 import com.example.integrations.security.BiometricUnlockHelper
+import com.example.integrations.upi.UpiNotificationListenerService
 import com.example.ui.MainUiState
 import com.example.ui.MainViewModel
 import com.example.ui.theme.LocalFinanceColors
@@ -97,7 +103,9 @@ fun SettingsScreen(
 
     var showPinDialog by remember { mutableStateOf(false) }
     var showAppIconDialog by remember { mutableStateOf(false) }
+    var showTrustedAppsDialog by remember { mutableStateOf(false) }
     var showClearDialog by remember { mutableStateOf(false) }
+    val blockedAlertPackages by UpiNotificationListenerService.recentBlockedAlertPackages.collectAsStateWithLifecycle()
     var showAboutSpecDialog by remember { mutableStateOf(false) }
     var exportStatus by remember { mutableStateOf<String?>(null) }
     var notifPermissionGranted by remember {
@@ -282,6 +290,10 @@ fun SettingsScreen(
                             onCheckedChange = { viewModel.setAutoSaveHighConfidenceUpi(it) }
                         )
                     }
+                    val defaultSmsPkg = remember(context) { UpiNotificationListenerService.getDefaultSmsPackage(context) }
+                    val defaultSmsLabel = remember(context, defaultSmsPkg) {
+                        defaultSmsPkg?.let { UpiNotificationListenerService.resolveAppLabel(context, it) }
+                    }
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.SpaceBetween,
@@ -290,7 +302,11 @@ fun SettingsScreen(
                         Column(modifier = Modifier.weight(1f)) {
                             Text("Trusted SMS & bank apps only", style = MaterialTheme.typography.bodyMedium)
                             Text(
-                                "Blocks chat apps (e.g. WhatsApp) from spoofing alerts",
+                                buildString {
+                                    append("Auto-trusts your Default SMS app")
+                                    if (!defaultSmsLabel.isNullOrBlank()) append(" ($defaultSmsLabel)")
+                                    append(" & blocks chat apps")
+                                },
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
@@ -299,6 +315,40 @@ fun SettingsScreen(
                             checked = prefs.restrictNotificationsToTrustedApps,
                             onCheckedChange = { viewModel.setRestrictNotificationsToTrustedApps(it) }
                         )
+                    }
+                    if (prefs.restrictNotificationsToTrustedApps) {
+                        val customCount = prefs.customTrustedPackages.size
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(12.dp))
+                                .clickable { showTrustedAppsDialog = true }
+                                .padding(vertical = 6.dp)
+                                .testTag("manage_custom_sms_apps"),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text("Custom messaging apps", style = MaterialTheme.typography.bodyMedium)
+                                Text(
+                                    when {
+                                        blockedAlertPackages.isNotEmpty() ->
+                                            "${blockedAlertPackages.size} blocked app detected — tap to allow"
+                                        customCount > 0 ->
+                                            "$customCount custom app(s) allowed • Tap to manage"
+                                        else ->
+                                            "Using a custom non-default SMS app? Tap to allow"
+                                    },
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = if (blockedAlertPackages.isNotEmpty()) sem.caution else MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                            Icon(
+                                Icons.AutoMirrored.Filled.KeyboardArrowRight,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
                     }
                     Row(
                         modifier = Modifier.fillMaxWidth(),
@@ -551,6 +601,120 @@ fun SettingsScreen(
 
             item { Spacer(Modifier.height(84.dp)) }
         }
+    }
+
+    if (showTrustedAppsDialog) {
+        val installedSmsApps = remember(context) {
+            UpiNotificationListenerService.queryInstalledSmsPackages(context)
+        }
+        val defaultSmsPkg = remember(context) { UpiNotificationListenerService.getDefaultSmsPackage(context) }
+        var manualPkgInput by remember { mutableStateOf("") }
+
+        AlertDialog(
+            onDismissRequest = { showTrustedAppsDialog = false },
+            title = { Text("Allowed Messaging Apps") },
+            text = {
+                Column(
+                    modifier = Modifier.verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    if (!defaultSmsPkg.isNullOrBlank()) {
+                        val label = remember(context, defaultSmsPkg) {
+                            UpiNotificationListenerService.resolveAppLabel(context, defaultSmsPkg)
+                        }
+                        Text(
+                            "Default SMS app: $label ($defaultSmsPkg) — automatically trusted.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = sem.inflow
+                        )
+                    }
+                    if (blockedAlertPackages.isNotEmpty()) {
+                        Text("Recently skipped payment alert apps:", style = MaterialTheme.typography.labelLarge)
+                        blockedAlertPackages.forEach { pkg ->
+                            val label = remember(context, pkg) { UpiNotificationListenerService.resolveAppLabel(context, pkg) }
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(label, style = MaterialTheme.typography.bodySmall)
+                                    Text(pkg, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                }
+                                TextButton(onClick = { viewModel.addCustomTrustedPackage(pkg, label) }) {
+                                    Text("Allow")
+                                }
+                            }
+                        }
+                    }
+                    if (installedSmsApps.isNotEmpty()) {
+                        Text("Installed SMS apps:", style = MaterialTheme.typography.labelLarge)
+                        installedSmsApps.forEach { (pkg, label) ->
+                            val isDefault = pkg == defaultSmsPkg
+                            val isTrusted = isDefault || pkg in prefs.customTrustedPackages
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(label, style = MaterialTheme.typography.bodySmall)
+                                    Text(pkg, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                }
+                                if (isDefault) {
+                                    Text("Default", style = MaterialTheme.typography.labelSmall, color = sem.inflow)
+                                } else {
+                                    Switch(
+                                        checked = isTrusted,
+                                        onCheckedChange = { checked ->
+                                            if (checked) viewModel.addCustomTrustedPackage(pkg, label)
+                                            else viewModel.removeCustomTrustedPackage(pkg)
+                                        }
+                                    )
+                                }
+                            }
+                        }
+                    }
+                    if (prefs.customTrustedPackages.isNotEmpty()) {
+                        Text("Custom trusted packages:", style = MaterialTheme.typography.labelLarge)
+                        prefs.customTrustedPackages.forEach { pkg ->
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Text(pkg, style = MaterialTheme.typography.bodySmall, modifier = Modifier.weight(1f))
+                                TextButton(onClick = { viewModel.removeCustomTrustedPackage(pkg) }) {
+                                    Text("Remove", color = sem.outflow)
+                                }
+                            }
+                        }
+                    }
+                    OutlinedTextField(
+                        value = manualPkgInput,
+                        onValueChange = { manualPkgInput = it },
+                        label = { Text("Add custom package ID (optional)") },
+                        placeholder = { Text("com.example.smsapp") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    if (manualPkgInput.isNotBlank()) {
+                        OutlinedButton(
+                            onClick = {
+                                viewModel.addCustomTrustedPackage(manualPkgInput.trim())
+                                manualPkgInput = ""
+                            },
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Text("Add Package")
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = { showTrustedAppsDialog = false }) { Text("Done") }
+            }
+        )
     }
 
     if (showAppIconDialog) {

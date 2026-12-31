@@ -8,6 +8,7 @@ import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.intPreferencesKey
 import androidx.datastore.preferences.core.longPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
+import androidx.datastore.preferences.core.stringSetPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
 import com.example.domain.model.CurrencyOption
 import com.example.domain.model.ThemeMode
@@ -41,7 +42,8 @@ data class AppPreferences(
     val failedPinAttempts: Int = 0,
     val pinLockoutUntilMillis: Long = 0L,
     val pinHash: String = "",
-    val pinSalt: String = ""
+    val pinSalt: String = "",
+    val customTrustedPackages: Set<String> = emptySet()
 )
 
 class PreferencesManager(private val context: Context) {
@@ -67,6 +69,7 @@ class PreferencesManager(private val context: Context) {
         val PIN_LOCKOUT_UNTIL = longPreferencesKey("pin_lockout_until")
         val PIN_HASH = stringPreferencesKey("pin_hash")
         val PIN_SALT = stringPreferencesKey("pin_salt")
+        val CUSTOM_TRUSTED_PACKAGES = stringSetPreferencesKey("custom_trusted_packages")
     }
 
     val preferencesFlow: Flow<AppPreferences> = context.dataStore.data.map { prefs ->
@@ -96,7 +99,8 @@ class PreferencesManager(private val context: Context) {
             failedPinAttempts = prefs[Keys.FAILED_PIN_ATTEMPTS] ?: 0,
             pinLockoutUntilMillis = prefs[Keys.PIN_LOCKOUT_UNTIL] ?: 0L,
             pinHash = hash,
-            pinSalt = prefs[Keys.PIN_SALT].orEmpty()
+            pinSalt = prefs[Keys.PIN_SALT].orEmpty(),
+            customTrustedPackages = prefs[Keys.CUSTOM_TRUSTED_PACKAGES] ?: emptySet()
         )
     }
 
@@ -126,6 +130,22 @@ class PreferencesManager(private val context: Context) {
 
     suspend fun setRestrictNotificationsToTrustedApps(enabled: Boolean) {
         context.dataStore.edit { it[Keys.RESTRICT_TRUSTED_APPS] = enabled }
+    }
+
+    suspend fun addCustomTrustedPackage(pkg: String) {
+        val cleaned = pkg.trim()
+        if (cleaned.isEmpty()) return
+        context.dataStore.edit { prefs ->
+            val current = prefs[Keys.CUSTOM_TRUSTED_PACKAGES] ?: emptySet()
+            prefs[Keys.CUSTOM_TRUSTED_PACKAGES] = current + cleaned
+        }
+    }
+
+    suspend fun removeCustomTrustedPackage(pkg: String) {
+        context.dataStore.edit { prefs ->
+            val current = prefs[Keys.CUSTOM_TRUSTED_PACKAGES] ?: emptySet()
+            prefs[Keys.CUSTOM_TRUSTED_PACKAGES] = current - pkg
+        }
     }
 
     suspend fun setRedactRawAlertText(enabled: Boolean) {

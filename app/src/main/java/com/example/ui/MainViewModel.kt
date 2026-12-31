@@ -415,6 +415,20 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch { prefsManager.setRestrictNotificationsToTrustedApps(enabled) }
     }
 
+    fun addCustomTrustedPackage(pkg: String, appLabel: String? = null) {
+        viewModelScope.launch {
+            prefsManager.addCustomTrustedPackage(pkg)
+            UpiNotificationListenerService.dismissBlockedAlertPackage(pkg)
+            _bannerMessage.value = "Allowed alerts from ${appLabel ?: pkg}"
+        }
+    }
+
+    fun removeCustomTrustedPackage(pkg: String) {
+        viewModelScope.launch {
+            prefsManager.removeCustomTrustedPackage(pkg)
+        }
+    }
+
     fun setRedactRawAlertText(enabled: Boolean) {
         viewModelScope.launch { prefsManager.setRedactRawAlertText(enabled) }
     }

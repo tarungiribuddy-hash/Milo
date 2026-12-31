@@ -92,6 +92,7 @@ fun CaptureHubScreen(
     val currency = uiState.preferences.currency.code
     var selectedTab by remember(initialTab) { mutableIntStateOf(initialTab) }
     val voiceState by viewModel.voiceState.collectAsStateWithLifecycle()
+    val blockedApps by UpiNotificationListenerService.recentBlockedAlertPackages.collectAsStateWithLifecycle()
 
     var voiceTextInput by remember { mutableStateOf("") }
     var alertTextInput by remember { mutableStateOf("") }
@@ -397,8 +398,17 @@ fun CaptureHubScreen(
                                         color = if (uiState.upiListenerEnabled) sem.onInflowContainer else sem.onCautionContainer
                                     )
                                 }
+                                val defaultSmsPkg = remember(context) { UpiNotificationListenerService.getDefaultSmsPackage(context) }
+                                val defaultSmsLabel = remember(context, defaultSmsPkg) {
+                                    defaultSmsPkg?.let { UpiNotificationListenerService.resolveAppLabel(context, it) }
+                                }
                                 Text(
-                                    "This uses Android NotificationListenerService — not direct bank sync. Only payment-like text is parsed locally on-device.",
+                                    buildString {
+                                        append("Uses Android NotificationListenerService locally on-device.")
+                                        if (!defaultSmsLabel.isNullOrBlank()) {
+                                            append(" Default SMS app ($defaultSmsLabel) is trusted automatically.")
+                                        }
+                                    },
                                     style = MaterialTheme.typography.bodySmall,
                                     color = if (uiState.upiListenerEnabled) sem.onInflowContainer else sem.onCautionContainer
                                 )
@@ -407,6 +417,45 @@ fun CaptureHubScreen(
                                     modifier = Modifier.testTag("upi_open_settings_button")
                                 ) {
                                     Text(if (uiState.upiListenerEnabled) "Manage Access" else "Review Privacy & Enable")
+                                }
+                            }
+                        }
+                    }
+
+                    if (uiState.preferences.restrictNotificationsToTrustedApps && blockedApps.isNotEmpty()) {
+                        item {
+                            Surface(
+                                shape = RoundedCornerShape(18.dp),
+                                color = sem.cautionContainer,
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    Text(
+                                        "Custom SMS / Alert App Skipped",
+                                        style = MaterialTheme.typography.titleSmall,
+                                        color = sem.onCautionContainer
+                                    )
+                                    Text(
+                                        "A payment notification arrived from a messaging app that isn't trusted yet. Tap Allow if you built or trust it:",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = sem.onCautionContainer
+                                    )
+                                    blockedApps.forEach { pkg ->
+                                        val label = remember(context, pkg) { UpiNotificationListenerService.resolveAppLabel(context, pkg) }
+                                        Row(
+                                            modifier = Modifier.fillMaxWidth(),
+                                            horizontalArrangement = Arrangement.SpaceBetween,
+                                            verticalAlignment = Alignment.CenterVertically
+                                        ) {
+                                            Column(modifier = Modifier.weight(1f)) {
+                                                Text(label, style = MaterialTheme.typography.bodyMedium, color = sem.onCautionContainer)
+                                                Text(pkg, style = MaterialTheme.typography.labelSmall, color = sem.onCautionContainer.copy(alpha = 0.8f))
+                                            }
+                                            Button(onClick = { viewModel.addCustomTrustedPackage(pkg, label) }) {
+                                                Text("Allow")
+                                            }
+                                        }
+                                    }
                                 }
                             }
                         }
