@@ -76,8 +76,10 @@ class UpiNotificationListenerService : NotificationListenerService() {
                 rawCombined
             }
             val cleanedText = DuplicateDetector.stripCarrierPrefix(preferredText)
-            if (isPromotionalSenderHeader(title) || isPromotionalSenderHeader(preferredText)) return@launch
+            val dltHeader = parseDltSenderHeader(title) ?: parseDltSenderHeader(preferredText)
+            if (dltHeader?.category == DltCategory.PROMOTIONAL) return@launch
             val ruleAlertMatch = looksLikeFinancialAlert(cleanedText)
+            if (dltHeader?.category == DltCategory.GOVERNMENT && !ruleAlertMatch) return@launch
             if (!ruleAlertMatch && isObviousOtpOrMandateNoise(cleanedText)) return@launch
             val aiEligible = prefs.aiSmsParserEnabled && GeminiAlertParser.shouldCheckWithAi(cleanedText)
             if (!ruleAlertMatch && !aiEligible) return@launch
@@ -101,6 +103,12 @@ class UpiNotificationListenerService : NotificationListenerService() {
             } else {
                 pkg
             }
+            val aiSourceHint = if (dltHeader != null) {
+                "$appDisplay • DLT Sender: ${dltHeader.rawHeader} (${dltHeader.category.label})"
+            } else {
+                appDisplay
+            }
+            val highSignalBankAlert = isHighSignalBankAlert(cleanedText, dltHeader)
 
             if (prefs.aiSmsParserEnabled) {
                 if (FirebaseApp.getApps(this@UpiNotificationListenerService).isEmpty()) {
@@ -111,7 +119,7 @@ class UpiNotificationListenerService : NotificationListenerService() {
                         rawText = cleanedText,
                         source = TransactionSource.UPI_NOTIFICATION,
                         notificationTimestampMillis = sbn.postTime,
-                        sourceAppHint = appDisplay
+                        sourceAppHint = aiSourceHint
                     )
                 } catch (e: CancellationException) {
                     throw e
@@ -122,35 +130,47 @@ class UpiNotificationListenerService : NotificationListenerService() {
 
                 if (aiOutcome != null) {
                     if (!aiOutcome.classification.isTransaction) {
-                        if (aiOutcome.classification != AlertMessageClass.NON_FINANCIAL) {
-                            app.container.repository.recordFilteredAlert(
-                                rawText = cleanedText,
-                                classificationLabel = aiOutcome.classification.label,
-                                reason = aiOutcome.reason,
-                                fileName = appDisplay,
-                                source = TransactionSource.UPI_NOTIFICATION,
-                                redactSensitiveText = prefs.redactRawAlertText
-                            )
+                        val safeFallbackAllowed = highSignalBankAlert && aiOutcome.classification in setOf(
+                            AlertMessageClass.NON_FINANCIAL,
+                            AlertMessageClass.BALANCE_ONLY,
+                            AlertMessageClass.REMINDER
+                        )
+                        if (!safeFallbackAllowed) {
+                            if (aiOutcome.classification != AlertMessageClass.NON_FINANCIAL || ruleAlertMatch) {
+                                app.container.repository.recordFilteredAlert(
+                                    rawText = cleanedText,
+                                    classificationLabel = aiOutcome.classification.label,
+                                    reason = aiOutcome.reason,
+                                    fileName = appDisplay,
+                                    source = TransactionSource.UPI_NOTIFICATION,
+                                    redactSensitiveText = prefs.redactRawAlertText
+                                )
+                            }
+                            return@launch
                         }
-                        return@launch
-                    }
-                    val aiCand = aiOutcome.candidate
-                    if (aiCand != null && aiCand.amountMinorUnits != null) {
-                        val annotated = aiCand.copy(
-                            notes = listOfNotNull(aiCand.notes, "App: $appDisplay")
-                                .joinToString(" • ")
-                                .ifBlank { null }
+                        Log.w(
+                            TAG,
+                            "AI classified high-signal bank alert as ${aiOutcome.classification.name}; falling back to local rules"
                         )
-                        app.container.repository.ingestParsedCandidate(
-                            candidate = annotated,
-                            currency = prefs.currency.code,
-                            fileName = appDisplay,
-                            forceDraft = !prefs.autoSaveHighConfidenceUpi,
-                            checkDuplicates = prefs.duplicateDetectionEnabled,
-                            redactSensitiveText = prefs.redactRawAlertText,
-                            overrideRefId = aiOutcome.extractedReferenceId
-                        )
-                        return@launch
+                    } else {
+                        val aiCand = aiOutcome.candidate
+                        if (aiCand != null && aiCand.amountMinorUnits != null) {
+                            val annotated = aiCand.copy(
+                                notes = listOfNotNull(aiCand.notes, "App: $appDisplay")
+                                    .joinToString(" • ")
+                                    .ifBlank { null }
+                            )
+                            app.container.repository.ingestParsedCandidate(
+                                candidate = annotated,
+                                currency = prefs.currency.code,
+                                fileName = appDisplay,
+                                forceDraft = !prefs.autoSaveHighConfidenceUpi,
+                                checkDuplicates = prefs.duplicateDetectionEnabled,
+                                redactSensitiveText = prefs.redactRawAlertText,
+                                overrideRefId = aiOutcome.extractedReferenceId
+                            )
+                            return@launch
+                        }
                     }
                 }
             }
@@ -248,13 +268,14 @@ class UpiNotificationListenerService : NotificationListenerService() {
         }
 
         private val financialKeywords = listOf(
-            "upi", "debited", "credited", "paid", "spent", "charged", "deducted",
+            "upi", "debited", "credited", "deposited", "deposit", "paid", "spent", "charged", "deducted",
             "withdrawn", "purchase", "purchased", "sent rs", "sent ₹", "sent inr",
             "sent you", "paid you",
             "received rs", "received ₹", "received inr", "inr", "rs.", "rs ", "₹",
             "refund", "cashback", "reversal", "reversed", "utr", "txn", "transaction",
             "a/c", "acct", "avl limit", "avl bal", "available limit", "available balance",
-            "payment failed", "declined", "auto-debit", "mandate", "neft", "imps", "rtgs"
+            "payment failed", "declined", "auto-debit", "mandate",
+            "neft", "neft cr", "neft dr", "imps", "imps cr", "imps dr", "rtgs", "rtgs cr", "rtgs dr"
         )
 
         private val nonTransactionKeywords = listOf(
@@ -273,10 +294,51 @@ class UpiNotificationListenerService : NotificationListenerService() {
 
         private val otpWordRegex = Regex("""(?i)\b(?:otp|one[\s-]?time[\s-]?password)\b""")
         private val promoOfferLinkRegex = Regex("""(?i)\b(?:t&c|apply\s+now|tap:|click\s+here)\b.*https?://|https?://.*\b(?:t&c|offer)\b""")
-        private val dltPromoHeaderRegex = Regex("""(?i)^[a-z0-9]{2}-[a-z0-9]{4,10}-p(?:\s*[—–\-:|]|$)""")
+        private val dltHeaderRegex = Regex("""(?i)^([a-z0-9]{2})-([a-z0-9]{3,10})-([tspg])(?:\s*[—–\-:|]|$)""")
+        private val highSignalBankRegex = Regex(
+            """(?i)(?:\b(?:inr|rs\.?|₹)\s*[0-9][0-9,]*(?:\.[0-9]{1,2})?.*?\b(?:deposited|credited|debited|spent|sent|withdrawn|deducted)\b|\b(?:neft|rtgs|imps)\s*(?:cr|dr|credit|debit)\b|\b(?:debited|credited)\s+by\s+[0-9])"""
+        )
+
+        enum class DltCategory(val suffix: String, val label: String) {
+            TRANSACTIONAL("T", "Transactional"),
+            SERVICE("S", "Service"),
+            PROMOTIONAL("P", "Promotional"),
+            GOVERNMENT("G", "Government")
+        }
+
+        data class DltSenderHeader(
+            val rawHeader: String,
+            val operatorCircle: String,
+            val entityId: String,
+            val category: DltCategory,
+            val isNumericEntity: Boolean
+        )
+
+        fun parseDltSenderHeader(textOrSender: String): DltSenderHeader? {
+            val trimmed = textOrSender.trim()
+            val match = dltHeaderRegex.find(trimmed) ?: return null
+            val prefix = match.groupValues[1].uppercase(Locale.US)
+            val entity = match.groupValues[2].uppercase(Locale.US)
+            val suffix = match.groupValues[3].uppercase(Locale.US)
+            val category = DltCategory.entries.firstOrNull { it.suffix == suffix } ?: return null
+            return DltSenderHeader(
+                rawHeader = "$prefix-$entity-$suffix",
+                operatorCircle = prefix,
+                entityId = entity,
+                category = category,
+                isNumericEntity = entity.all { it.isDigit() }
+            )
+        }
 
         fun isPromotionalSenderHeader(textOrSender: String): Boolean =
-            dltPromoHeaderRegex.containsMatchIn(textOrSender.trim())
+            parseDltSenderHeader(textOrSender)?.category == DltCategory.PROMOTIONAL
+
+        fun isHighSignalBankAlert(text: String, dltHeader: DltSenderHeader? = null): Boolean {
+            if (dltHeader?.category == DltCategory.PROMOTIONAL) return false
+            if (dltHeader?.category == DltCategory.GOVERNMENT) return false
+            if (!looksLikeFinancialAlert(text)) return false
+            return highSignalBankRegex.containsMatchIn(text)
+        }
 
         fun isObviousOtpOrMandateNoise(text: String): Boolean {
             if (otpWordRegex.containsMatchIn(text)) return true

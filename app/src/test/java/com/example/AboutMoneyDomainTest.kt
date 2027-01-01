@@ -680,4 +680,60 @@ class AboutMoneyDomainTest {
         assertTrue(com.example.integrations.upi.UpiNotificationListenerService.isPromotionalSenderHeader("AT-650001-P — $airtelPromo"))
         assertFalse(com.example.integrations.upi.UpiNotificationListenerService.looksLikeFinancialAlert(airtelPromo))
     }
+
+    @Test
+    fun neftDepositAlert_andAllDltSenderHeaders_parseAccurately() {
+        val svc = com.example.integrations.upi.UpiNotificationListenerService
+
+        // TRAI DLT Sender ID breakdown checks (-S, -T, -P, -G, numeric promo)
+        val hdfcService = svc.parseDltSenderHeader("AD-HDFCBK-S")
+        assertNotNull(hdfcService)
+        assertEquals("AD", hdfcService!!.operatorCircle)
+        assertEquals("HDFCBK", hdfcService.entityId)
+        assertEquals(com.example.integrations.upi.UpiNotificationListenerService.Companion.DltCategory.SERVICE, hdfcService.category)
+        assertFalse(hdfcService.isNumericEntity)
+
+        val amazonTxn = svc.parseDltSenderHeader("VM-AMAZON-T — Alert")
+        assertNotNull(amazonTxn)
+        assertEquals(com.example.integrations.upi.UpiNotificationListenerService.Companion.DltCategory.TRANSACTIONAL, amazonTxn!!.category)
+
+        val swiggyService = svc.parseDltSenderHeader("JK-SWIGGY-S")
+        assertNotNull(swiggyService)
+        assertEquals(com.example.integrations.upi.UpiNotificationListenerService.Companion.DltCategory.SERVICE, swiggyService!!.category)
+
+        val myntraPromo = svc.parseDltSenderHeader("BP-MYNTRA-P")
+        assertNotNull(myntraPromo)
+        assertEquals(com.example.integrations.upi.UpiNotificationListenerService.Companion.DltCategory.PROMOTIONAL, myntraPromo!!.category)
+        assertTrue(svc.isPromotionalSenderHeader("BP-MYNTRA-P — 50% off sale"))
+
+        val govtHeader = svc.parseDltSenderHeader("AX-GOVTIN-G")
+        assertNotNull(govtHeader)
+        assertEquals(com.example.integrations.upi.UpiNotificationListenerService.Companion.DltCategory.GOVERNMENT, govtHeader!!.category)
+
+        val numericPromo = svc.parseDltSenderHeader("VM-650012-P")
+        assertNotNull(numericPromo)
+        assertEquals(com.example.integrations.upi.UpiNotificationListenerService.Companion.DltCategory.PROMOTIONAL, numericPromo!!.category)
+        assertTrue(numericPromo.isNumericEntity)
+
+        // HDFC NEFT Deposit alert reported by user
+        val neftSms = "Update! INR 1,12,800.00 deposited in HDFC Bank A/c XX6479 on 01-JAN-27 for NEFT Cr-HSBC0110005-ERNST + YOUNG LLP-TARUNGIRI K R-HSBCN00123986706.Avl bal INR 1,12,840.46. Cheque deposits in A/C are subject to clearing"
+        assertTrue(svc.looksLikeFinancialAlert(neftSms))
+        assertTrue(svc.isHighSignalBankAlert(neftSms, hdfcService))
+        assertTrue(com.example.integrations.ai.GeminiAlertParser.shouldCheckWithAi(neftSms))
+
+        val parsed = TransactionParser.parseUpiOrAlertText(DuplicateDetector.stripCarrierPrefix("AD-HDFCBK-S — $neftSms"))
+        assertEquals(11280000L, parsed.amountMinorUnits)
+        assertEquals(TransactionDirection.INFLOW, parsed.direction)
+        assertEquals(TransactionKind.INCOME, parsed.kind)
+        assertEquals(TransactionStatus.SUCCESS, parsed.status)
+        assertEquals("ERNST + YOUNG LLP", parsed.counterparty)
+        assertEquals("6479", parsed.cardLastFour)
+        assertEquals("2027-01", MoneyUtils.yearMonthOf(parsed.dateMillis!!))
+        assertEquals("HSBCN00123986706", DuplicateDetector.extractReferenceId(neftSms))
+
+        // Confirm high-signal guard stays false for OTP, cancelled mandate, and promo headers
+        assertFalse(svc.isHighSignalBankAlert(neftSms, myntraPromo))
+        assertFalse(svc.isHighSignalBankAlert("OTP is 596423 for txn of INR 1230.75 at LINK-COM* O on HDFC Bank card ending 3386.", amazonTxn))
+        assertFalse(svc.isHighSignalBankAlert("Your UPI-Mandate is successfully cancelled towards AWS India for 15000.00 from A/c No.XXXXXX2414.", hdfcService))
+    }
 }

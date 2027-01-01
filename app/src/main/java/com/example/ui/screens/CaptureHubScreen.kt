@@ -563,6 +563,11 @@ fun CaptureHubScreen(
                                             "Airtel Offer",
                                             "AT-650001-P — Offer for 9944XXX679 ! Recharge with Rs. 399 & get unlimited calls, Unlimited 4G + 5G data on all handsets & 100 SMS/day, for 28 days. Recharge on Airtel Thanks App with ZERO CONVENIENCE FEE i.airtel.in/AirRech",
                                             "preset_airtel_offer"
+                                        ),
+                                        Triple(
+                                            "NEFT Deposit",
+                                            "AD-HDFCBK-S — Update! INR 1,12,800.00 deposited in HDFC Bank A/c XX6479 on 01-JAN-27 for NEFT Cr-HSBC0110005-ERNST + YOUNG LLP-TARUNGIRI K R-HSBCN00123986706.Avl bal INR 1,12,840.46. Cheque deposits in A/C are subject to clearing",
+                                            "preset_neft_deposit"
                                         )
                                     )
                                 }

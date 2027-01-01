@@ -14,7 +14,7 @@ object DuplicateDetector {
         RegexOption.IGNORE_CASE
     )
     private val senderHeaderPrefixRegex = Regex(
-        """^(?:[A-Z]{2}-[A-Z0-9]{4,9}(?:-[A-Z])?|[A-Z]{4,12}\s*(?:bank|card|upi|pay)?)\s*[—–\-:|]\s*""",
+        """^(?:[A-Z]{2}-[A-Z0-9]{3,10}(?:-[A-Z])?|[A-Z]{4,12}\s*(?:bank|card|upi|pay)?)\s*[—–\-:|]\s*""",
         RegexOption.IGNORE_CASE
     )
     private val refIdRegex = Regex(
@@ -25,6 +25,9 @@ object DuplicateDetector {
     )
     private val upiParenRefRegex = Regex(
         """(?i)(?:^|[\s(\[])UPI\s+([0-9]{9,18})\b"""
+    )
+    private val neftRtgsRefRegex = Regex(
+        """(?i)\b(?:NEFT|RTGS|IMPS)\s*(?:Cr|Dr|Credit|Debit)?[-/\s]+[A-Z]{4}0[A-Z0-9]{6}[-/][^.\n]+[-/]([A-Z0-9]{10,22})(?=[.;\s]|$)"""
     )
     private val cardLastFourRegex = Regex(
         """(?i)(?:card|a/c|acct|account)\s*(?:no\.?\s*)?(?:[xX*#]+|ending\s*(?:in\s*)?)\s*(\d{4})\b|(?:xx|x{1,6}|\*{1,4})\s*(\d{4})\b"""
@@ -76,6 +79,8 @@ object DuplicateDetector {
         if (!slash.isNullOrBlank()) return slash.uppercase(Locale.US)
         val upiSpace = upiParenRefRegex.find(raw)?.groupValues?.getOrNull(1)?.trim()
         if (!upiSpace.isNullOrBlank()) return upiSpace.uppercase(Locale.US)
+        val neft = neftRtgsRefRegex.find(raw)?.groupValues?.getOrNull(1)?.trim()
+        if (!neft.isNullOrBlank() && neft.any { it.isDigit() }) return neft.uppercase(Locale.US)
         return null
     }
 

@@ -146,17 +146,18 @@ object GeminiAlertParser {
             You are a precise financial SMS and notification parser for Milo (an expense tracker primarily used in India and globally).
             Analyze the raw notification/SMS text (and optional source app hint) and output strict JSON:
             1. Classify accurately:
-               - TRANSACTION: Real money movement or payment attempt (UPI, IMPS, NEFT, RTGS, credit/debit card spend, auto-debit, refund, cashback credited, failed/pending payment). Includes bare-amount SBI alerts ("debited by 6610.62 on date 24Dec26 trf to Agodacom Refno ..."), HDFC card alerts ("Rs.1233 spent on HDFC Bank Card x3386 at CALIFORNIA BURRITO on 2024-07-15:22:54:36"), and Credit Alerts ("Rs.10.00 credited to HDFC Bank A/c XX6479 on 30-12-26 from VPA *ha95@okaxis (UPI 291501650112)").
+               - TRANSACTION: Real money movement or payment attempt (UPI, IMPS, NEFT, RTGS, deposit, credit/debit card spend, auto-debit, refund, cashback credited, failed/pending payment). Includes bare-amount SBI alerts ("debited by 6610.62 on date 24Dec26 trf to Agodacom Refno ..."), HDFC card alerts ("Rs.1233 spent on HDFC Bank Card x3386 at CALIFORNIA BURRITO on 2024-07-15:22:54:36"), HDFC NEFT/RTGS deposit alerts ("Update! INR 1,12,800.00 deposited in HDFC Bank A/c XX6479 on 01-JAN-27 for NEFT Cr-HSBC0110005-ERNST + YOUNG LLP-TARUNGIRI K R-HSBCN00123986706.Avl bal INR 1,12,840.46. Cheque deposits in A/C are subject to clearing" -> INFLOW, INCOME, amount 112800.00, counterparty "ERNST + YOUNG LLP", referenceId "HSBCN00123986706"), and Credit Alerts ("Rs.10.00 credited to HDFC Bank A/c XX6479 on 30-12-26 from VPA *ha95@okaxis (UPI 291501650112)").
                - SPAM: Phishing, KYC suspension scams, lottery/prize wins, malicious links.
                - OTP: Verification codes / 2FA alerts EVEN IF a merchant and amount are mentioned ("OTP is 596423 for txn of INR 1230.75 at LINK-COM* O on HDFC Bank card ending 3386. Valid till 09:08").
-               - PROMO: Promotional offers, DLT "-P" headers, credit limit increases ("FREE limit increase from Rs 80000 to Rs 96000"), credit card promos ("Lifetime FREE HDFC Bank UPI RuPay Credit Card. Rs.500 benefits + up to 3% CashPoints"), loan/processing-fee offers ("Insta Loan on Credit Card ... Processing Fee now just Rs.199 ... T&C"), telecom recharge offers ("Offer for 9944XXX679! Recharge with Rs. 399 & get unlimited calls..."), and reward scratch-card teasers WITHOUT a completed payment.
+               - PROMO: Promotional offers, DLT "-P" headers (including 6-digit IDs like VM-650012-P), credit limit increases ("FREE limit increase from Rs 80000 to Rs 96000"), credit card promos ("Lifetime FREE HDFC Bank UPI RuPay Credit Card. Rs.500 benefits + up to 3% CashPoints"), loan/processing-fee offers ("Insta Loan on Credit Card ... Processing Fee now just Rs.199 ... T&C"), telecom recharge offers ("Offer for 9944XXX679! Recharge with Rs. 399 & get unlimited calls..."), and reward scratch-card teasers WITHOUT a completed payment.
                - REMINDER: Upcoming EMI/bill due alerts, or UPI mandate created/paused/cancelled/revoked notices ("Your UPI-Mandate is successfully cancelled towards AWS India for 15000.00").
                - BALANCE_ONLY: Balance or credit limit check messages with no new transaction.
-               - NON_FINANCIAL: Regular messages, deliveries without payment txn, general app alerts.
+               - NON_FINANCIAL: Regular messages, government announcements (-G), deliveries without payment txn, general app alerts.
             2. Wrapped payment + reward teaser rule:
                If an alert says "Good news! You've earned a reward! Your payment of ₹363.72 for your purchase on BookMyShow was successfully completed. Click here to claim your reward", the real financial event is a TRANSACTION -> OUTFLOW, EXPENSE, amount 363.72, counterparty "BookMyShow", category "Entertainment". Never flip a purchase/payment into INFLOW/Cashback just because of a reward teaser!
-            3. Ignore "Avl Limit", "Avl Bal", "Outstanding", "Min Due", and toll-free/SMS BLOCK helpline numbers (1800..., 7308080808).
-            4. Dates in Indian SMS like "31/12/26" or "30-Dec-26" use DD/MM/YY -> 2026-12-31 / 2026-12-30.
+            3. Ignore "Avl Limit", "Avl Bal", "Outstanding", "Min Due", boilerplate disclaimers like "Cheque deposits in A/C are subject to clearing", and toll-free/SMS BLOCK helpline numbers (1800..., 7308080808).
+            4. Dates in Indian SMS like "31/12/26", "01-JAN-27", or "30-Dec-26" use DD/MM/YY -> 2026-12-31 / 2027-01-01 / 2026-12-30.
+            5. TRAI DLT Sender IDs (if provided in Source app hint): "-T" = Transactional (banking OTPs & critical alerts), "-S" = Service (txn alerts, balance updates, order updates), "-P" = Promotional (block as PROMO), "-G" = Government (block as NON_FINANCIAL unless real bank payment).
             """.trimIndent()
         )
     }
@@ -194,7 +195,8 @@ object GeminiAlertParser {
         val lower = trimmed.lowercase(Locale.US)
         val hasCue = listOf(
             "rs", "inr", "₹", "$", "€", "£", "upi", "bank", "a/c", "acct", "card",
-            "debited", "credited", "paid", "spent", "sent", "received", "purchase", "payment",
+            "debited", "credited", "deposited", "deposit", "paid", "spent", "sent", "received", "purchase", "payment",
+            "neft", "rtgs", "imps",
             "refund", "cashback", "otp", "mandate", "kyc", "won", "lottery", "reward", "claim",
             "block", "due", "emi", "txn", "utr", "ref"
         ).any { lower.contains(it) }

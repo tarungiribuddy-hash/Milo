@@ -87,10 +87,13 @@ object TransactionParser {
     private val whitespaceRegex = Regex("""\s+""")
     private val stopLookahead =
         """(?=\s+(?:on\s+\d|on\s+date|on\s+(?:today|yesterday)|was\s+|has\s+been\s+|is\s+(?:successfully|completed|pending|failed|declined)|by\b|via\b|using\b|refno\b|ref\b|upi\s*ref|from\b|to\b|utr\b|txn\b|avl\b|avail\b|available\b|bal\b|updated\b|new\s+bal|credit\s+limit|limit\b|info\b)|\s*\(upi|\s+:\d|[.;\n]|$)"""
-    private val toAtMerchantRegex = Regex("""(?i)\b(?:to|at|towards)\s+([A-Za-z0-9][A-Za-z0-9 &'.@*/_-]{1,42}?)$stopLookahead""")
-    private val onMerchantRegex = Regex("""(?i)\bon\s+([A-Za-z0-9][A-Za-z0-9 &'.@*/_-]{1,42}?)$stopLookahead""")
-    private val forMerchantRegex = Regex("""(?i)\bfor\s+([A-Za-z0-9][A-Za-z0-9 &'.@*/_-]{1,42}?)$stopLookahead""")
-    private val fromMerchantRegex = Regex("""(?i)\b(?:from|by)\s+([A-Za-z0-9][A-Za-z0-9 &'.@*/_-]{1,42}?)$stopLookahead""")
+    private val neftRtgsRegex = Regex(
+        """(?i)\b(?:NEFT|RTGS|IMPS)\s*(?:Cr|Dr|Credit|Debit)?[-/\s]+(?:[A-Z]{4}0[A-Z0-9]{6}[-/])?([^-\n.]{2,60}?)(?:[-/]([^-\n.]+))?(?:[-/]([A-Z0-9]{8,22}))?(?=[.;\n]|$)"""
+    )
+    private val toAtMerchantRegex = Regex("""(?i)\b(?:to|at|towards)\s+([A-Za-z0-9][A-Za-z0-9 &+'.@*/_-]{1,42}?)$stopLookahead""")
+    private val onMerchantRegex = Regex("""(?i)\bon\s+([A-Za-z0-9][A-Za-z0-9 &+'.@*/_-]{1,42}?)$stopLookahead""")
+    private val forMerchantRegex = Regex("""(?i)\bfor\s+([A-Za-z0-9][A-Za-z0-9 &+'.@*/_-]{1,42}?)$stopLookahead""")
+    private val fromMerchantRegex = Regex("""(?i)\b(?:from|by)\s+([A-Za-z0-9][A-Za-z0-9 &+'.@*/_-]{1,42}?)$stopLookahead""")
     private val inflowPrepPatterns = listOf(fromMerchantRegex, toAtMerchantRegex, onMerchantRegex, forMerchantRegex)
     private val outflowPrepPatterns = listOf(toAtMerchantRegex, onMerchantRegex, forMerchantRegex, fromMerchantRegex)
     private val maskedAccountOnlyRegex = Regex("""^[xX*#0-9\s/-]+$""")
@@ -391,7 +394,7 @@ object TransactionParser {
         listOf("refunded", "refund successful").any { lower.contains(it) } ->
             TransactionStatus.REFUNDED
         listOf(
-            "sent", "paid", "debited", "credited", "received", "success", "completed",
+            "sent", "paid", "debited", "credited", "deposited", "received", "success", "completed",
             "approved", "spent", "charged", "withdrawn", "purchased", "deducted", "transferred"
         ).any { lower.contains(it) } ->
             TransactionStatus.SUCCESS
@@ -457,6 +460,14 @@ object TransactionParser {
         val infoUpiMatch = infoUpiRegex.find(cleaned)
         if (infoUpiMatch != null) {
             val candidate = sanitizeMerchant(infoUpiMatch.groupValues[1])
+            if (candidate != null) return candidate
+        }
+
+        // 1b. Handle NEFT/RTGS/IMPS structured alerts:
+        // "NEFT Cr-HSBC0110005-ERNST + YOUNG LLP-TARUNGIRI K R-HSBCN00123986706"
+        val neftMatch = neftRtgsRegex.find(cleaned)
+        if (neftMatch != null) {
+            val candidate = sanitizeMerchant(neftMatch.groupValues[1])
             if (candidate != null) return candidate
         }
 
