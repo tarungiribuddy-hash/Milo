@@ -49,6 +49,7 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import com.example.domain.calc.FinanceCalculator
+import com.example.domain.model.DefaultCategories
 import com.example.domain.model.TransactionDirection
 import com.example.domain.model.TransactionKind
 import com.example.domain.model.TransactionStatus
@@ -141,6 +142,8 @@ fun ReportsScreen(
             it.currency.equals(currency, ignoreCase = true) &&
                 it.status != TransactionStatus.FAILED &&
                 it.direction == TransactionDirection.OUTFLOW &&
+                (it.kind == TransactionKind.EXPENSE || it.kind == TransactionKind.PAYMENT) &&
+                !DefaultCategories.isInvestment(it.kind, it.category) &&
                 it.status != TransactionStatus.REFUNDED &&
                 it.status != TransactionStatus.REVERSED &&
                 it.transactionDateMillis != null &&
@@ -189,6 +192,8 @@ fun ReportsScreen(
                 it.currency.equals(currency, ignoreCase = true) &&
                     it.status != TransactionStatus.FAILED &&
                     it.direction == TransactionDirection.OUTFLOW &&
+                    (it.kind == TransactionKind.EXPENSE || it.kind == TransactionKind.PAYMENT) &&
+                    !DefaultCategories.isInvestment(it.kind, it.category) &&
                     it.status != TransactionStatus.REFUNDED &&
                     it.status != TransactionStatus.REVERSED &&
                     it.transactionDateMillis != null &&
@@ -294,6 +299,7 @@ fun ReportsScreen(
                                 IncomeExpenseBarChart(
                                     incomeMinorUnits = activeSummary.totalInflowWithCashbackMinorUnits,
                                     outflowMinorUnits = activeSummary.netOutflowMinorUnits,
+                                    investmentsMinorUnits = activeSummary.investmentsMinorUnits,
                                     transfersMinorUnits = activeSummary.transfersMinorUnits,
                                     currencyCode = currency
                                 )
@@ -550,6 +556,9 @@ fun ReportsScreen(
                                 SummaryLine("Other inflows", MoneyUtils.format((uiState.summary.incomeMinorUnits - salaryTotal).coerceAtLeast(0L), currency), sem.inflow)
                                 SummaryLine("Cashback (separate)", MoneyUtils.format(uiState.summary.cashbackMinorUnits, currency), sem.inflow)
                                 SummaryLine("Net expenses", MoneyUtils.format(uiState.summary.netOutflowMinorUnits, currency), sem.outflow)
+                                if (uiState.summary.investmentsMinorUnits > 0L) {
+                                    SummaryLine("Investments (separate)", MoneyUtils.format(uiState.summary.investmentsMinorUnits, currency), sem.caution)
+                                }
                                 SummaryLine("Refunds / reversals", MoneyUtils.format(uiState.summary.refundsMinorUnits + uiState.summary.reversalsMinorUnits, currency), sem.transfer)
                             }
                         }

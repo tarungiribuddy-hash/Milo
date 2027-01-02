@@ -262,7 +262,8 @@ fun AboutMoneyRoot(
                                 onOpenVoice = { navController.navigate(Routes.captureRoute(0)) },
                                 onOpenOcr = { navController.navigate(Routes.captureRoute(1)) },
                                 onOpenUpiAlerts = { navController.navigate(Routes.captureRoute(2)) },
-                                onOpenReviewInbox = { navController.navigate(Routes.captureRoute(3)) },
+                                onOpenGmail = { navController.navigate(Routes.captureRoute(3)) },
+                                onOpenReviewInbox = { navController.navigate(Routes.captureRoute(4)) },
                                 onOpenBudgets = { navigateTop(Routes.BUDGETS) },
                                 onOpenSplit = { navController.navigate(Routes.SPLIT) },
                                 onOpenTax = {
@@ -321,7 +322,8 @@ fun AboutMoneyRoot(
                                 viewModel = viewModel,
                                 onOpenAccounts = { navController.navigate(Routes.ACCOUNTS) },
                                 onOpenSplit = { navController.navigate(Routes.SPLIT) },
-                                onOpenCaptureUpi = { navController.navigate(Routes.captureRoute(2)) }
+                                onOpenCaptureUpi = { navController.navigate(Routes.captureRoute(2)) },
+                                onOpenGmailImport = { navController.navigate(Routes.captureRoute(3)) }
                             )
                         }
 

@@ -583,6 +583,9 @@ class AboutMoneyDomainTest {
     fun geminiAlertParser_shouldCheckWithAi_filtersNoise() {
         assertFalse(com.example.integrations.ai.GeminiAlertParser.shouldCheckWithAi("ok"))
         assertFalse(com.example.integrations.ai.GeminiAlertParser.shouldCheckWithAi("Hey how are you"))
+        assertFalse(com.example.integrations.ai.GeminiAlertParser.shouldCheckWithAi("Call me at 5pm today"))
+        assertFalse(com.example.integrations.ai.GeminiAlertParser.shouldCheckWithAi("Your order arrives in 2 hours"))
+        assertFalse(com.example.integrations.ai.GeminiAlertParser.shouldCheckWithAi("I sent you the photos"))
         assertTrue(com.example.integrations.ai.GeminiAlertParser.shouldCheckWithAi("Sent Rs.15.00 from HDFC Bank A/C *6479"))
         assertTrue(com.example.integrations.ai.GeminiAlertParser.shouldCheckWithAi("CONGRATULATIONS! Claim your reward link"))
     }
@@ -735,5 +738,233 @@ class AboutMoneyDomainTest {
         assertFalse(svc.isHighSignalBankAlert(neftSms, myntraPromo))
         assertFalse(svc.isHighSignalBankAlert("OTP is 596423 for txn of INR 1230.75 at LINK-COM* O on HDFC Bank card ending 3386.", amazonTxn))
         assertFalse(svc.isHighSignalBankAlert("Your UPI-Mandate is successfully cancelled towards AWS India for 15000.00 from A/c No.XXXXXX2414.", hdfcService))
+    }
+
+    @Test
+    fun investments_parsingAndAccountingSeparation_keepExpensesClean() {
+        val licSms = "Sent Rs.12000.00 From HDFC Bank A/C *6479 To LIC of India On 01/01/27 Ref 700112233445"
+        val pLic = TransactionParser.parseUpiOrAlertText(licSms)
+        assertEquals(1200000L, pLic.amountMinorUnits)
+        assertEquals(TransactionDirection.OUTFLOW, pLic.direction)
+        assertEquals(TransactionKind.INVESTMENT, pLic.kind)
+        assertEquals(com.example.domain.model.DefaultCategories.INVESTMENTS_CATEGORY, pLic.category)
+
+        val mfSms = "INR 5,000.00 debited from A/c XX6479 towards Groww Mutual Fund SIP on 02-Jan-27."
+        val pMf = TransactionParser.parseUpiOrAlertText(mfSms)
+        assertEquals(500000L, pMf.amountMinorUnits)
+        assertEquals(TransactionDirection.OUTFLOW, pMf.direction)
+        assertEquals(TransactionKind.INVESTMENT, pMf.kind)
+        assertEquals(com.example.domain.model.DefaultCategories.INVESTMENTS_CATEGORY, pMf.category)
+
+        // Word-boundary check: "Comfort" contains "mf" and must not classify as investment
+        val comfortSms = "Paid Rs 500 to Comfort Inn"
+        val pComfort = TransactionParser.parseUpiOrAlertText(comfortSms)
+        assertEquals(TransactionKind.EXPENSE, pComfort.kind)
+        assertFalse(com.example.domain.model.DefaultCategories.isInvestmentCategory(pComfort.category))
+
+        val txns = listOf(
+            TransactionEntity(
+                counterparty = "Employer",
+                amountMinorUnits = 5000000L,
+                direction = TransactionDirection.INFLOW,
+                kind = TransactionKind.SALARY,
+                category = "Salary",
+                status = TransactionStatus.SUCCESS
+            ),
+            TransactionEntity(
+                counterparty = "Swiggy",
+                amountMinorUnits = 100000L,
+                direction = TransactionDirection.OUTFLOW,
+                kind = TransactionKind.EXPENSE,
+                category = "Food & Dining",
+                accountId = "hdfc_6479",
+                status = TransactionStatus.SUCCESS
+            ),
+            TransactionEntity(
+                counterparty = "LIC of India",
+                amountMinorUnits = 1200000L,
+                direction = TransactionDirection.OUTFLOW,
+                kind = TransactionKind.INVESTMENT,
+                category = com.example.domain.model.DefaultCategories.INVESTMENTS_CATEGORY,
+                accountId = "hdfc_6479",
+                status = TransactionStatus.SUCCESS
+            ),
+            TransactionEntity(
+                counterparty = "HDFC Mutual Fund",
+                amountMinorUnits = 500000L,
+                direction = TransactionDirection.OUTFLOW,
+                kind = TransactionKind.EXPENSE, // tagged only by category
+                category = com.example.domain.model.DefaultCategories.INVESTMENTS_CATEGORY,
+                accountId = "hdfc_6479",
+                status = TransactionStatus.SUCCESS
+            )
+        )
+
+        val summary = FinanceCalculator.summarize(txns, yearMonthFilter = null)
+        assertEquals(5000000L, summary.incomeMinorUnits)
+        assertEquals(100000L, summary.netOutflowMinorUnits)
+        assertEquals(1700000L, summary.investmentsMinorUnits)
+        assertEquals(1800000L, summary.totalOutflowIncludingInvestmentsMinorUnits)
+        assertEquals(3200000L, summary.netCashflowMinorUnits) // 50,000 - 1,000 - 17,000
+        assertEquals(listOf("Food & Dining" to 100000L), summary.categorySpend)
+        assertEquals(mapOf("hdfc_6479" to 100000L), summary.cardSpend)
+        assertEquals(mapOf("hdfc_6479" to 1), summary.cardTxnCount)
+    }
+
+    @Test
+    fun gmailUtils_stripsHtmlFiltersNoiseAndParsesBankEmail() {
+        val utils = com.example.integrations.gmail.GmailHtmlUtils
+
+        // Validates safe Gmail message IDs only
+        assertTrue(utils.isValidMessageId("193a8b7c6d5e4f01"))
+        assertFalse(utils.isValidMessageId("../users/me/settings"))
+        assertFalse(utils.isValidMessageId("id?foo=bar"))
+
+        // Strips scripts/styles/tags and decodes INR entity
+        val rawHtml = """
+            <html><head><style>.x{color:red}</style><script>alert(1)</script></head>
+            <body><!-- hidden --><p>Dear Customer,</p>
+            <p>&#8377;2,450.00 debited from HDFC Bank A/c XX6479 on 02-Jan-27 to SWIGGY&amp;CO.</p>
+            <p>Ref 673299881122</p>
+            <p>Warm Regards,<br/>HDFC Bank</p></body></html>
+        """.trimIndent()
+        val plain = utils.htmlToPlainText(rawHtml)
+        assertFalse(plain.contains("alert(1)"))
+        assertFalse(plain.contains("color:red"))
+        assertFalse(plain.contains("hidden"))
+        assertTrue(plain.contains("₹2,450.00"))
+        assertTrue(plain.contains("SWIGGY&CO"))
+
+        val compact = utils.compactForParsing(
+            subject = "Transaction Alert: HDFC Bank",
+            sender = "alerts@hdfcbank.net",
+            plainBody = plain
+        )
+        assertFalse(compact.contains("Warm Regards"))
+        assertTrue(utils.looksLikeTransactionEmail("alerts@hdfcbank.net", "Transaction Alert: HDFC Bank", compact))
+
+        val parsed = TransactionParser.parseUpiOrAlertText(
+            rawText = compact,
+            source = com.example.domain.model.TransactionSource.EMAIL
+        )
+        assertEquals(245000L, parsed.amountMinorUnits)
+        assertEquals(TransactionDirection.OUTFLOW, parsed.direction)
+        assertEquals("6479", parsed.cardLastFour)
+        assertEquals(com.example.domain.model.TransactionSource.EMAIL, parsed.source)
+
+        // Investment SIP email passes filter and classifies as INVESTMENT
+        val sipBody = "Your Mutual Fund SIP of Rs. 5,000.00 for Groww was debited from A/c XX6479 on 02-Jan-27."
+        assertTrue(utils.looksLikeTransactionEmail("noreply@groww.in", "SIP Processed", sipBody))
+        val parsedSip = TransactionParser.parseUpiOrAlertText(sipBody, com.example.domain.model.TransactionSource.EMAIL)
+        assertEquals(TransactionKind.INVESTMENT, parsedSip.kind)
+
+        // OTP, promo, and cancelled mandate emails must be rejected
+        assertFalse(utils.looksLikeTransactionEmail("alerts@hdfcbank.net", "OTP Alert", "OTP is 596423 for txn of INR 1230.75 at LINK-COM. Do not share OTP."))
+        assertFalse(utils.looksLikeTransactionEmail("offers@hdfcbank.net", "Pre-approved Insta Loan Offer", "Get instant loan offer Rs. 5,00,000 processing fee Rs. 199. Unsubscribe."))
+        assertFalse(utils.looksLikeTransactionEmail("alerts@sbi.co.in", "UPI Mandate Cancelled", "Your UPI-Mandate is successfully cancelled towards AWS India for 15000.00."))
+        assertFalse(utils.looksLikeTransactionEmail("news@example.com", "Weekly Digest", "Here are the top stories this week."))
+    }
+
+    @Test
+    fun gmailIncrementalQuery_newOnlyCursorAndBackfillModes() {
+        val utils = com.example.integrations.gmail.GmailHtmlUtils
+
+        // Baseline "New only" mode fetches zero old mail
+        assertEquals("", utils.buildIncrementalQuery(afterCursorMillis = 0L, daysBack = 0))
+
+        // Once cursor is set, always queries strictly after (cursor - 120s) even if daysBack > 0
+        val cursorMillis = 1_767_300_000_000L
+        val expectedAfterSec = (cursorMillis / 1000L) - 120L
+        val incremental = utils.buildIncrementalQuery(afterCursorMillis = cursorMillis, daysBack = 30)
+        assertTrue(incremental.startsWith("after:$expectedAfterSec "))
+        assertFalse(incremental.contains("newer_than:"))
+
+        // Explicit backfill before cursor is set uses bounded newer_than window
+        val backfill = utils.buildIncrementalQuery(afterCursorMillis = 0L, daysBack = 7)
+        assertTrue(backfill.startsWith("newer_than:7d "))
+    }
+
+    @Test
+    fun crossSourceEmailAndNotification_deduplicatesSafely() {
+        val baseTime = 1_767_300_000_000L
+
+        // 1. Same UTR / UPI ref deduplicates even hours apart across notification and email
+        val refA = DuplicateDetector.packSourceReference("hash_sms", "673299881122")
+        val refB = DuplicateDetector.packSourceReference("hash_email", "673299881122")
+        assertTrue(
+            DuplicateDetector.isLikelyDuplicate(
+                existingHash = refA,
+                existingAmount = 245000L,
+                existingCounterparty = "Swiggy",
+                existingDateMillis = baseTime,
+                newHash = refB,
+                newAmount = 245000L,
+                newCounterparty = "SWIGGY TECHNOLOGIES",
+                newDateMillis = baseTime + 4 * 60 * 60_000L,
+                existingSource = "UPI_NOTIFICATION",
+                newSource = "EMAIL"
+            )
+        )
+
+        // 2. Different UPI refs stay separate even within 1 minute on the same card
+        val refC = DuplicateDetector.packSourceReference("hash_email_2", "673299881199")
+        assertFalse(
+            DuplicateDetector.isLikelyDuplicate(
+                existingHash = refA,
+                existingAmount = 1500L,
+                existingCounterparty = "Chai Point",
+                existingDateMillis = baseTime,
+                newHash = refC,
+                newAmount = 1500L,
+                newCounterparty = "Chai Point",
+                newDateMillis = baseTime + 60_000L,
+                existingCardLastFour = "6479",
+                newCardLastFour = "6479",
+                existingDirection = "OUTFLOW",
+                newDirection = "OUTFLOW",
+                existingSource = "UPI_NOTIFICATION",
+                newSource = "EMAIL"
+            )
+        )
+
+        // 3. Delayed bank email (20 min later) with same card + amount catches echo when ref ID is absent
+        assertTrue(
+            DuplicateDetector.isLikelyDuplicate(
+                existingHash = "hash_sms_only",
+                existingAmount = 73300L,
+                existingCounterparty = "Amazon",
+                existingDateMillis = baseTime,
+                newHash = "hash_email_only",
+                newAmount = 73300L,
+                newCounterparty = "AMAZON PAY IN E",
+                newDateMillis = baseTime + 20 * 60_000L,
+                existingCardLastFour = "2006",
+                newCardLastFour = "2006",
+                existingDirection = "OUTFLOW",
+                newDirection = "OUTFLOW",
+                existingSource = "UPI_NOTIFICATION",
+                newSource = "EMAIL"
+            )
+        )
+
+        // 4. UPI app push (no cardLastFour) + delayed bank email (6 min later, has cardLastFour) deduplicates
+        assertTrue(
+            DuplicateDetector.isLikelyDuplicate(
+                existingHash = "hash_gpay",
+                existingAmount = 50000L,
+                existingCounterparty = "Katta Sirisha",
+                existingDateMillis = baseTime,
+                newHash = "hash_bank_email",
+                newAmount = 50000L,
+                newCounterparty = "*ha95@okaxis",
+                newDateMillis = baseTime + 6 * 60_000L,
+                existingCardLastFour = null,
+                newCardLastFour = "6479",
+                existingDirection = "INFLOW",
+                newDirection = "INFLOW",
+                existingSource = "UPI_NOTIFICATION",
+                newSource = "EMAIL"
+            )
+        )
     }
 }

@@ -123,13 +123,15 @@ fun IncomeExpenseBarChart(
     outflowMinorUnits: Long,
     transfersMinorUnits: Long,
     currencyCode: String,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    investmentsMinorUnits: Long = 0L
 ) {
     val sem = LocalFinanceColors.current
-    val maxVal = maxOf(incomeMinorUnits, outflowMinorUnits, transfersMinorUnits, 1L)
+    val maxVal = maxOf(incomeMinorUnits, outflowMinorUnits, investmentsMinorUnits, transfersMinorUnits, 1L)
     val bars = listOf(
         Triple("Inflow", incomeMinorUnits, sem.inflow),
         Triple("Spending", outflowMinorUnits, sem.outflow),
+        Triple("Investments", investmentsMinorUnits, sem.caution),
         Triple("Transfers", transfersMinorUnits, sem.transfer)
     )
 

@@ -39,6 +39,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.unit.dp
 import com.example.data.local.TransactionEntity
+import com.example.domain.model.DefaultCategories
 import com.example.domain.model.TransactionDirection
 import com.example.domain.model.TransactionKind
 import com.example.domain.model.TransactionSource
@@ -51,6 +52,7 @@ import com.example.ui.theme.LocalFinanceColors
 private enum class LedgerFilter(val label: String) {
     ALL("All"),
     OUTFLOW("Expenses"),
+    INVESTMENT("Investments"),
     INFLOW("Income"),
     TRANSFER("Transfers"),
     REFUND_CB("Refund/Cashback"),
@@ -87,7 +89,8 @@ fun TransactionsScreen(
         val list = uiState.transactions.filter { txn ->
             val matchesFilter = when (selectedFilter) {
                 LedgerFilter.ALL -> !txn.isDraft
-                LedgerFilter.OUTFLOW -> !txn.isDraft && txn.direction == TransactionDirection.OUTFLOW
+                LedgerFilter.OUTFLOW -> !txn.isDraft && txn.direction == TransactionDirection.OUTFLOW && !DefaultCategories.isInvestment(txn.kind, txn.category)
+                LedgerFilter.INVESTMENT -> !txn.isDraft && DefaultCategories.isInvestment(txn.kind, txn.category)
                 LedgerFilter.INFLOW -> !txn.isDraft && txn.direction == TransactionDirection.INFLOW
                 LedgerFilter.TRANSFER -> !txn.isDraft && txn.direction == TransactionDirection.TRANSFER
                 LedgerFilter.REFUND_CB -> !txn.isDraft && (txn.kind == TransactionKind.REFUND || txn.kind == TransactionKind.CASHBACK || txn.kind == TransactionKind.REVERSAL)

@@ -1,6 +1,7 @@
 package com.example.domain.calc
 
 import com.example.data.local.TransactionEntity
+import com.example.domain.model.DefaultCategories
 import com.example.domain.model.TransactionDirection
 import com.example.domain.model.TransactionKind
 import com.example.domain.model.TransactionStatus
@@ -12,6 +13,7 @@ data class AccountingSummary(
     val refundsMinorUnits: Long = 0L,
     val reversalsMinorUnits: Long = 0L,
     val cashbackMinorUnits: Long = 0L,
+    val investmentsMinorUnits: Long = 0L,
     val transfersMinorUnits: Long = 0L,
     val pendingCount: Int = 0,
     val failedExcludedCount: Int = 0,
@@ -25,11 +27,14 @@ data class AccountingSummary(
     val netOutflowMinorUnits: Long
         get() = (grossOutflowMinorUnits - refundsMinorUnits - reversalsMinorUnits).coerceAtLeast(0L)
 
+    val totalOutflowIncludingInvestmentsMinorUnits: Long
+        get() = netOutflowMinorUnits + investmentsMinorUnits
+
     val totalInflowWithCashbackMinorUnits: Long
         get() = incomeMinorUnits + cashbackMinorUnits
 
     val netCashflowMinorUnits: Long
-        get() = totalInflowWithCashbackMinorUnits - netOutflowMinorUnits
+        get() = totalInflowWithCashbackMinorUnits - netOutflowMinorUnits - investmentsMinorUnits
 }
 
 object FinanceCalculator {
@@ -82,6 +87,7 @@ object FinanceCalculator {
         var refunds = 0L
         var reversals = 0L
         var cashback = 0L
+        var investments = 0L
         var transfers = 0L
         var pendingCount = 0
         var failedExcluded = 0
@@ -141,6 +147,11 @@ object FinanceCalculator {
                 txn.direction == TransactionDirection.INFLOW -> {
                     income += txn.amountMinorUnits
                 }
+                txn.direction == TransactionDirection.OUTFLOW &&
+                    !isNeutralizedDebit &&
+                    DefaultCategories.isInvestment(txn.kind, txn.category) -> {
+                    investments += txn.amountMinorUnits
+                }
                 txn.direction == TransactionDirection.OUTFLOW && !isNeutralizedDebit -> {
                     grossOutflow += txn.amountMinorUnits
                     categoryMap[txn.category] = (categoryMap[txn.category] ?: 0L) + txn.amountMinorUnits
@@ -161,6 +172,7 @@ object FinanceCalculator {
             refundsMinorUnits = refunds,
             reversalsMinorUnits = reversals,
             cashbackMinorUnits = cashback,
+            investmentsMinorUnits = investments,
             transfersMinorUnits = transfers,
             pendingCount = pendingCount,
             failedExcludedCount = failedExcluded,

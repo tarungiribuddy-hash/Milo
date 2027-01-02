@@ -25,6 +25,11 @@ import android.util.Log
 import com.example.integrations.ai.AiAlertAnalysis
 import com.example.integrations.ai.AiAlertUiState
 import com.example.integrations.ai.GeminiAlertParser
+import com.example.integrations.gmail.GmailApiClient
+import com.example.integrations.gmail.GmailApiException
+import com.example.integrations.gmail.GmailSyncCoordinator
+import com.example.integrations.gmail.GmailSyncScheduler
+import com.example.integrations.gmail.GmailSyncUiState
 import com.example.integrations.ocr.OcrResult
 import com.example.integrations.ocr.OcrService
 import com.example.integrations.upi.UpiNotificationListenerService
@@ -87,6 +92,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val _alertDuplicateWarning = MutableStateFlow<String?>(null)
     private val _bannerMessage = MutableStateFlow<String?>(null)
     private val _isLocked = MutableStateFlow(false)
+    private val _gmailSyncState = MutableStateFlow<GmailSyncUiState>(GmailSyncUiState.Idle)
+    val gmailSyncState: StateFlow<GmailSyncUiState> = _gmailSyncState
+    // Short-lived OAuth access token kept strictly in memory (never written to disk or logged)
+    private var cachedGmailAccessToken: String? = null
     private var lockInitialized = false
 
     private val transientFlow = combine(
@@ -578,6 +587,156 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch { prefsManager.setAiSmsParserEnabled(enabled) }
     }
 
+    // --- Gmail Read-Only Transaction Sync ---
+    fun setGmailSyncDaysBack(days: Int) {
+        viewModelScope.launch { prefsManager.setGmailSyncDaysBack(days) }
+    }
+
+    fun setGmailAutoSyncOnOpen(enabled: Boolean) {
+        viewModelScope.launch { prefsManager.setGmailAutoSyncOnOpen(enabled) }
+    }
+
+    fun onGmailAuthStarted() {
+        _gmailSyncState.value = GmailSyncUiState.Authorizing
+    }
+
+    fun onGmailAuthFailed(message: String) {
+        _gmailSyncState.value = GmailSyncUiState.Error(message = message, needsReauth = true)
+    }
+
+    fun autoSyncGmailIfDue() {
+        val prefs = uiState.value.preferences
+        if (!prefs.gmailSyncEnabled || !prefs.gmailAutoSyncOnOpen) return
+        val busy = _gmailSyncState.value is GmailSyncUiState.Authorizing ||
+            _gmailSyncState.value is GmailSyncUiState.Syncing
+        if (busy) return
+        val elapsed = System.currentTimeMillis() - prefs.gmailLastSyncMillis
+        if (elapsed < RESUME_SYNC_COOLDOWN_MS) return
+
+        viewModelScope.launch {
+            val token = cachedGmailAccessToken
+                ?: GmailApiClient.trySilentAuthorize(getApplication())
+                ?: return@launch
+            cachedGmailAccessToken = token
+            try {
+                val latestPrefs = uiState.value.preferences
+                val result = GmailSyncCoordinator.syncMessages(
+                    accessToken = token,
+                    repository = repository,
+                    prefs = latestPrefs,
+                    onProgress = {}
+                )
+                if (result.skippedBusy) return@launch
+                val summary = formatGmailSummary(result)
+                prefsManager.recordGmailSyncSuccess(
+                    newScannedIds = result.newlyScannedIds,
+                    summaryText = summary,
+                    nextCursorMillis = result.nextCursorMillis
+                )
+                if (result.importedCount > 0) {
+                    _bannerMessage.value = "Gmail imported ${result.importedCount} new transaction(s)"
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: GmailApiException) {
+                if (e.statusCode == 401 || e.statusCode == 403) {
+                    val stale = cachedGmailAccessToken
+                    cachedGmailAccessToken = null
+                    GmailApiClient.clearToken(getApplication(), stale)
+                }
+                Log.w(TAG, "Silent resume Gmail sync failed with HTTP ${e.statusCode}")
+            } catch (e: Exception) {
+                Log.w(TAG, "Silent resume Gmail sync skipped", e)
+            }
+        }
+    }
+
+    fun syncGmailWithToken(accessToken: String) {
+        if (accessToken.isBlank()) {
+            onGmailAuthFailed("Google did not return a Gmail access token.")
+            return
+        }
+        cachedGmailAccessToken = accessToken
+        viewModelScope.launch {
+            _gmailSyncState.value = GmailSyncUiState.Syncing("Connecting to Gmail...")
+            try {
+                val prefs = uiState.value.preferences
+                val result = GmailSyncCoordinator.syncMessages(
+                    accessToken = accessToken,
+                    repository = repository,
+                    prefs = prefs,
+                    onProgress = { msg -> _gmailSyncState.value = GmailSyncUiState.Syncing(msg) }
+                )
+                if (result.skippedBusy) {
+                    _gmailSyncState.value = GmailSyncUiState.Idle
+                    return@launch
+                }
+                val summary = formatGmailSummary(result)
+                prefsManager.recordGmailSyncSuccess(
+                    newScannedIds = result.newlyScannedIds,
+                    summaryText = summary,
+                    nextCursorMillis = result.nextCursorMillis
+                )
+                GmailSyncScheduler.cancel(getApplication())
+                _gmailSyncState.value = GmailSyncUiState.Success(
+                    importedCount = result.importedCount,
+                    duplicateCount = result.duplicateCount,
+                    filteredCount = result.filteredCount,
+                    scannedCount = result.scannedCount,
+                    baselineInitialized = result.baselineInitialized
+                )
+                _bannerMessage.value = when {
+                    result.baselineInitialized -> "Gmail ready — tracking new emails from now"
+                    result.importedCount > 0 -> "Gmail imported ${result.importedCount} transaction(s)"
+                    else -> summary
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: GmailApiException) {
+                if (e.statusCode == 401 || e.statusCode == 403) {
+                    val stale = cachedGmailAccessToken
+                    cachedGmailAccessToken = null
+                    GmailApiClient.clearToken(getApplication(), stale)
+                    _gmailSyncState.value = GmailSyncUiState.Error(
+                        message = if (e.statusCode == 401) {
+                            "Gmail session expired. Tap Connect & Sync to re-authorize."
+                        } else {
+                            "Gmail permission denied or API disabled in your Google Cloud project (${e.message})."
+                        },
+                        needsReauth = true
+                    )
+                } else {
+                    _gmailSyncState.value = GmailSyncUiState.Error(
+                        message = "Gmail sync failed: ${e.message}"
+                    )
+                }
+            } catch (e: Exception) {
+                Log.e(TAG, "Gmail sync error", e)
+                _gmailSyncState.value = GmailSyncUiState.Error(
+                    message = e.localizedMessage ?: "Unable to read Gmail right now."
+                )
+            }
+        }
+    }
+
+    private fun formatGmailSummary(result: com.example.integrations.gmail.GmailSyncBatchResult): String = when {
+        result.baselineInitialized -> "Ready — tracking new emails from now"
+        result.scannedCount == 0 -> "No new transaction emails found"
+        else -> "Imported ${result.importedCount} • ${result.duplicateCount} duplicate(s) • ${result.filteredCount} ignored"
+    }
+
+    fun disconnectGmail() {
+        val token = cachedGmailAccessToken
+        cachedGmailAccessToken = null
+        viewModelScope.launch {
+            GmailSyncScheduler.cancel(getApplication())
+            GmailApiClient.clearToken(getApplication(), token)
+            prefsManager.clearGmailSyncState()
+            _gmailSyncState.value = GmailSyncUiState.Idle
+            _bannerMessage.value = "Gmail disconnected from Milo"
+        }
+    }
+
     fun setBlockScreenshotsWhenLocked(enabled: Boolean) {
         viewModelScope.launch { prefsManager.setBlockScreenshotsWhenLocked(enabled) }
     }
@@ -733,5 +892,6 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     private companion object {
         private const val TAG = "MainViewModel"
+        private const val RESUME_SYNC_COOLDOWN_MS = 5 * 60_000L
     }
 }

@@ -9,6 +9,7 @@ enum class TransactionDirection(val label: String) {
 enum class TransactionKind(val label: String, val defaultDirection: TransactionDirection) {
     EXPENSE("Expense", TransactionDirection.OUTFLOW),
     PAYMENT("Payment", TransactionDirection.OUTFLOW),
+    INVESTMENT("Investment", TransactionDirection.OUTFLOW),
     INCOME("Income", TransactionDirection.INFLOW),
     SALARY("Salary", TransactionDirection.INFLOW),
     REFUND("Refund", TransactionDirection.INFLOW),
@@ -29,6 +30,7 @@ enum class TransactionStatus(val label: String) {
 enum class TransactionSource(val label: String, val shortLabel: String) {
     MANUAL("Manual Entry", "Manual"),
     UPI_NOTIFICATION("UPI Notification", "UPI Alert"),
+    EMAIL("Gmail Alert", "Email"),
     OCR_IMAGE("Receipt / Screenshot OCR", "OCR"),
     OCR_PDF("PDF Document OCR", "PDF"),
     VOICE("Voice Dictation", "Voice"),
@@ -86,6 +88,8 @@ enum class CurrencyOption(val code: String, val symbol: String, val label: Strin
 }
 
 object DefaultCategories {
+    const val INVESTMENTS_CATEGORY = "Investments"
+
     val outflowCategories = listOf(
         "Food & Dining",
         "Groceries",
@@ -96,6 +100,7 @@ object DefaultCategories {
         "Bills & Utilities",
         "Rent",
         "Subscriptions",
+        INVESTMENTS_CATEGORY,
         "Health",
         "Travel",
         "Entertainment",
@@ -121,6 +126,15 @@ object DefaultCategories {
         "Wallet Top-up",
         "Savings Move"
     )
+
+    fun isInvestmentCategory(category: String): Boolean {
+        val c = category.trim()
+        return c.equals(INVESTMENTS_CATEGORY, ignoreCase = true) ||
+            c.equals("Investment", ignoreCase = true)
+    }
+
+    fun isInvestment(kind: TransactionKind, category: String): Boolean =
+        kind == TransactionKind.INVESTMENT || isInvestmentCategory(category)
 
     fun forDirection(direction: TransactionDirection): List<String> = when (direction) {
         TransactionDirection.OUTFLOW -> outflowCategories

@@ -35,6 +35,7 @@ import androidx.compose.material.icons.filled.CallSplit
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.DeleteForever
 import androidx.compose.material.icons.filled.Download
+import androidx.compose.material.icons.filled.Email
 import androidx.compose.material.icons.filled.Info
 import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.NotificationsActive
@@ -94,6 +95,7 @@ fun SettingsScreen(
     onOpenAccounts: () -> Unit,
     onOpenSplit: () -> Unit,
     onOpenCaptureUpi: () -> Unit,
+    onOpenGmailImport: () -> Unit,
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
@@ -247,6 +249,12 @@ fun SettingsScreen(
                         title = "Automatic UPI Notification Reader",
                         subtitle = if (uiState.upiListenerEnabled) "Access enabled" else "Disabled — tap to configure",
                         onClick = onOpenCaptureUpi
+                    )
+                    SettingsRowItem(
+                        icon = Icons.Filled.Email,
+                        title = "Gmail Transaction Reader",
+                        subtitle = if (prefs.gmailSyncEnabled) "Connected — tap to sync emails" else "Read bank & UPI alerts from Gmail",
+                        onClick = onOpenGmailImport
                     )
                 }
             }

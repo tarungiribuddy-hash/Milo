@@ -134,7 +134,9 @@ object DuplicateDetector {
 
         val resolvedExistingRef = existingRefHash ?: extractPackedRefHash(existingHash)
         val resolvedNewRef = newRefHash ?: extractPackedRefHash(newHash)
-        if (!resolvedExistingRef.isNullOrBlank() && resolvedExistingRef == resolvedNewRef) return true
+        if (!resolvedExistingRef.isNullOrBlank() && !resolvedNewRef.isNullOrBlank()) {
+            return resolvedExistingRef == resolvedNewRef
+        }
 
         if (newAmount == null || existingAmount != newAmount) return false
         if (existingDirection != null && newDirection != null && existingDirection != newDirection) return false
@@ -145,22 +147,28 @@ object DuplicateDetector {
             null
         }
 
-        // Same card + exact amount within 10 minutes catches SMS + bank push echo with different merchant labels
+        val isCrossEmailNotification = (existingSource == "EMAIL" && newSource == "UPI_NOTIFICATION") ||
+            (existingSource == "UPI_NOTIFICATION" && newSource == "EMAIL")
+        val isAutoCapturePair = (existingSource == "UPI_NOTIFICATION" || existingSource == "EMAIL") &&
+            (newSource == "UPI_NOTIFICATION" || newSource == "EMAIL")
+
+        // Same card + exact amount catches SMS/push + delayed email echo with different merchant labels
+        val cardEchoWindowMs = if (isCrossEmailNotification) THIRTY_MINUTES_MS else TEN_MINUTES_MS
         if (!existingCardLastFour.isNullOrBlank() &&
             !newCardLastFour.isNullOrBlank() &&
             existingCardLastFour == newCardLastFour &&
             timeDiff != null &&
-            timeDiff <= TEN_MINUTES_MS
+            timeDiff <= cardEchoWindowMs
         ) {
             return true
         }
 
-        // UPI app push (no cardLastFour, human name) + Bank SMS (has cardLastFour, masked VPA) within 3 minutes
-        if (existingSource == "UPI_NOTIFICATION" &&
-            newSource == "UPI_NOTIFICATION" &&
+        // UPI app push (no cardLastFour, human name) + Bank SMS/Email (has cardLastFour, masked VPA)
+        val missingCardEchoWindowMs = if (isCrossEmailNotification) TEN_MINUTES_MS else THREE_MINUTES_MS
+        if (isAutoCapturePair &&
             (existingCardLastFour.isNullOrBlank() != newCardLastFour.isNullOrBlank()) &&
             timeDiff != null &&
-            timeDiff <= THREE_MINUTES_MS
+            timeDiff <= missingCardEchoWindowMs
         ) {
             return true
         }

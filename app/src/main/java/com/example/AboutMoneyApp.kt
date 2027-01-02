@@ -7,6 +7,7 @@ import com.example.data.local.PreferencesManager
 import com.example.data.repository.FinanceRepository
 import com.example.domain.entitlement.EntitlementService
 import com.example.domain.entitlement.LocalEntitlementService
+import com.example.integrations.gmail.GmailSyncScheduler
 import com.example.integrations.notifications.ReportNotificationHelper
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -34,6 +35,7 @@ class AboutMoneyApp : Application() {
             ReportNotificationHelper.ensureChannel(applicationContext)
             val prefs = container.preferencesManager.preferencesFlow.first()
             ReportNotificationHelper.scheduleAll(applicationContext, prefs)
+            GmailSyncScheduler.cancel(applicationContext)
         }
     }
 }

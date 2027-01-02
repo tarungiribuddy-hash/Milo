@@ -44,7 +44,15 @@ data class AppPreferences(
     val pinHash: String = "",
     val pinSalt: String = "",
     val customTrustedPackages: Set<String> = emptySet(),
-    val aiSmsParserEnabled: Boolean = true
+    val aiSmsParserEnabled: Boolean = true,
+    val gmailSyncEnabled: Boolean = false,
+    val gmailLastSyncMillis: Long = 0L,
+    val gmailLastCursorMillis: Long = 0L,
+    val gmailLastSyncSummary: String = "",
+    val gmailSyncDaysBack: Int = 0, // 0 = new mail only (no old mail backfill)
+    val gmailAutoSyncOnOpen: Boolean = true,
+    val gmailBackgroundIntervalMinutes: Int = 0, // App open only (zero background wakeups)
+    val gmailImportedMessageIds: Set<String> = emptySet()
 )
 
 class PreferencesManager(private val context: Context) {
@@ -72,6 +80,14 @@ class PreferencesManager(private val context: Context) {
         val PIN_SALT = stringPreferencesKey("pin_salt")
         val CUSTOM_TRUSTED_PACKAGES = stringSetPreferencesKey("custom_trusted_packages")
         val AI_SMS_PARSER_ENABLED = booleanPreferencesKey("ai_sms_parser_enabled")
+        val GMAIL_SYNC_ENABLED = booleanPreferencesKey("gmail_sync_enabled")
+        val GMAIL_LAST_SYNC_MILLIS = longPreferencesKey("gmail_last_sync_millis")
+        val GMAIL_LAST_CURSOR_MILLIS = longPreferencesKey("gmail_last_cursor_millis")
+        val GMAIL_LAST_SYNC_SUMMARY = stringPreferencesKey("gmail_last_sync_summary")
+        val GMAIL_SYNC_DAYS_BACK = intPreferencesKey("gmail_sync_days_back")
+        val GMAIL_AUTO_SYNC_ON_OPEN = booleanPreferencesKey("gmail_auto_sync_on_open")
+        val GMAIL_BG_INTERVAL_MINUTES = intPreferencesKey("gmail_bg_interval_minutes")
+        val GMAIL_IMPORTED_IDS = stringSetPreferencesKey("gmail_imported_ids")
     }
 
     val preferencesFlow: Flow<AppPreferences> = context.dataStore.data.map { prefs ->
@@ -103,7 +119,15 @@ class PreferencesManager(private val context: Context) {
             pinHash = hash,
             pinSalt = prefs[Keys.PIN_SALT].orEmpty(),
             customTrustedPackages = prefs[Keys.CUSTOM_TRUSTED_PACKAGES] ?: emptySet(),
-            aiSmsParserEnabled = prefs[Keys.AI_SMS_PARSER_ENABLED] ?: true
+            aiSmsParserEnabled = prefs[Keys.AI_SMS_PARSER_ENABLED] ?: true,
+            gmailSyncEnabled = prefs[Keys.GMAIL_SYNC_ENABLED] ?: false,
+            gmailLastSyncMillis = prefs[Keys.GMAIL_LAST_SYNC_MILLIS] ?: 0L,
+            gmailLastCursorMillis = prefs[Keys.GMAIL_LAST_CURSOR_MILLIS] ?: 0L,
+            gmailLastSyncSummary = prefs[Keys.GMAIL_LAST_SYNC_SUMMARY].orEmpty(),
+            gmailSyncDaysBack = prefs[Keys.GMAIL_SYNC_DAYS_BACK] ?: 0,
+            gmailAutoSyncOnOpen = prefs[Keys.GMAIL_AUTO_SYNC_ON_OPEN] ?: true,
+            gmailBackgroundIntervalMinutes = 0,
+            gmailImportedMessageIds = prefs[Keys.GMAIL_IMPORTED_IDS] ?: emptySet()
         )
     }
 
@@ -157,6 +181,54 @@ class PreferencesManager(private val context: Context) {
 
     suspend fun setAiSmsParserEnabled(enabled: Boolean) {
         context.dataStore.edit { it[Keys.AI_SMS_PARSER_ENABLED] = enabled }
+    }
+
+    suspend fun setGmailSyncDaysBack(days: Int) {
+        context.dataStore.edit { prefs ->
+            prefs[Keys.GMAIL_SYNC_DAYS_BACK] = days.coerceIn(0, 30)
+            // Reset cursor when the user explicitly selects a new backfill window (or New only)
+            prefs[Keys.GMAIL_LAST_CURSOR_MILLIS] = 0L
+        }
+    }
+
+    suspend fun setGmailAutoSyncOnOpen(enabled: Boolean) {
+        context.dataStore.edit { it[Keys.GMAIL_AUTO_SYNC_ON_OPEN] = enabled }
+    }
+
+    suspend fun setGmailBackgroundIntervalMinutes(minutes: Int) {
+        val allowed = if (minutes in setOf(0, 15, 30, 60)) minutes else 15
+        context.dataStore.edit { it[Keys.GMAIL_BG_INTERVAL_MINUTES] = allowed }
+    }
+
+    suspend fun recordGmailSyncSuccess(
+        newScannedIds: Set<String>,
+        summaryText: String,
+        nextCursorMillis: Long,
+        syncTimeMillis: Long = System.currentTimeMillis()
+    ) {
+        context.dataStore.edit { prefs ->
+            prefs[Keys.GMAIL_SYNC_ENABLED] = true
+            prefs[Keys.GMAIL_LAST_SYNC_MILLIS] = syncTimeMillis
+            val existingCursor = prefs[Keys.GMAIL_LAST_CURSOR_MILLIS] ?: 0L
+            prefs[Keys.GMAIL_LAST_CURSOR_MILLIS] = maxOf(existingCursor, nextCursorMillis)
+            prefs[Keys.GMAIL_LAST_SYNC_SUMMARY] = summaryText
+            val merged = (prefs[Keys.GMAIL_IMPORTED_IDS] ?: emptySet()) + newScannedIds
+            // Cap stored message IDs so DataStore stays tiny
+            prefs[Keys.GMAIL_IMPORTED_IDS] = if (merged.size > 300) {
+                merged.toList().takeLast(300).toSet()
+            } else {
+                merged
+            }
+        }
+    }
+
+    suspend fun clearGmailSyncState() {
+        context.dataStore.edit { prefs ->
+            prefs[Keys.GMAIL_SYNC_ENABLED] = false
+            prefs[Keys.GMAIL_LAST_SYNC_MILLIS] = 0L
+            prefs[Keys.GMAIL_LAST_CURSOR_MILLIS] = 0L
+            prefs[Keys.GMAIL_LAST_SYNC_SUMMARY] = ""
+        }
     }
 
     suspend fun setBlockScreenshotsWhenLocked(enabled: Boolean) {

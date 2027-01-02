@@ -30,6 +30,7 @@ import androidx.compose.material.icons.filled.LocalGasStation
 import androidx.compose.material.icons.filled.LocalGroceryStore
 import androidx.compose.material.icons.filled.Movie
 import androidx.compose.material.icons.filled.Payments
+import androidx.compose.material.icons.filled.Savings
 import androidx.compose.material.icons.filled.School
 import androidx.compose.material.icons.filled.ShoppingBag
 import androidx.compose.material.icons.filled.Subscriptions
@@ -54,6 +55,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.example.data.local.TransactionEntity
+import com.example.domain.model.DefaultCategories
 import com.example.domain.model.ParseConfidence
 import com.example.domain.model.TransactionDirection
 import com.example.domain.model.TransactionKind
@@ -73,6 +75,7 @@ fun categoryIcon(category: String): ImageVector {
         c.contains("bill") || c.contains("util") -> Icons.Filled.Bolt
         c.contains("rent") -> Icons.Filled.Home
         c.contains("sub") -> Icons.Filled.Subscriptions
+        c.contains("invest") || c.contains("lic") || c.contains("mutual") || c.contains("sip") -> Icons.Filled.Savings
         c.contains("health") || c.contains("pharm") -> Icons.Filled.HealthAndSafety
         c.contains("travel") || c.contains("flight") -> Icons.Outlined.Flight
         c.contains("entertain") || c.contains("movie") -> Icons.Filled.Movie
@@ -179,12 +182,15 @@ fun TransactionRow(
 ) {
     val sem = LocalFinanceColors.current
     val isFailed = transaction.status == TransactionStatus.FAILED
+    val isInvestment = DefaultCategories.isInvestment(transaction.kind, transaction.category)
     val (accentBg, accentFg, amountPrefix) = when {
         isFailed -> Triple(MaterialTheme.colorScheme.surfaceVariant, MaterialTheme.colorScheme.onSurfaceVariant, "")
         transaction.direction == TransactionDirection.TRANSFER ->
             Triple(sem.transferContainer, sem.transfer, "")
         transaction.direction == TransactionDirection.INFLOW ->
             Triple(sem.inflowContainer, sem.inflow, "+")
+        isInvestment ->
+            Triple(sem.cautionContainer, sem.caution, "-")
         else ->
             Triple(sem.outflowContainer, sem.outflow, "-")
     }
@@ -248,7 +254,7 @@ fun TransactionRow(
                         maxLines = 1
                     )
                 }
-                if (transaction.isDraft || transaction.status != TransactionStatus.SUCCESS || transaction.kind == TransactionKind.REFUND || transaction.kind == TransactionKind.CASHBACK || accountName != null) {
+                if (transaction.isDraft || isInvestment || transaction.status != TransactionStatus.SUCCESS || transaction.kind == TransactionKind.REFUND || transaction.kind == TransactionKind.CASHBACK || accountName != null) {
                     Spacer(Modifier.height(4.dp))
                     Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                         if (transaction.isDraft) {
@@ -260,6 +266,9 @@ fun TransactionRow(
                             StatusPill("Pending", sem.cautionContainer, sem.onCautionContainer)
                         } else if (transaction.status == TransactionStatus.REFUNDED || transaction.status == TransactionStatus.REVERSED) {
                             StatusPill(transaction.status.label, sem.transferContainer, sem.onTransferContainer)
+                        }
+                        if (isInvestment) {
+                            StatusPill("Investment", sem.cautionContainer, sem.onCautionContainer)
                         }
                         if (transaction.kind == TransactionKind.CASHBACK) {
                             StatusPill("Cashback", sem.inflowContainer, sem.onInflowContainer)

@@ -1,5 +1,6 @@
 package com.example.domain.parser
 
+import com.example.domain.model.DefaultCategories
 import com.example.domain.model.ParseConfidence
 import com.example.domain.model.ParsedCandidate
 import com.example.domain.model.TransactionDirection
@@ -105,6 +106,10 @@ object TransactionParser {
     private val dayMonthOnlyRegex = Regex("""\bon\s+(\d{1,2})[/-](\d{1,2})(?!\s*[/-]\d)\b""")
     private val namedDateFmt = ThreadLocal.withInitial { SimpleDateFormat("d MMM yyyy", Locale.US) }
 
+    private val investmentRegex = Regex(
+        """(?i)\b(?:lic|life\s+insurance\s+corp|mutual\s*funds?|mf|sip|elss|ppf|nps|sgb|demat|zerodha|groww|kuvera|upstox|angel\s*one|indmoney|etmoney|cams|kfintech|hdfc\s*mf|sbi\s*mf|axis\s*mf|icici\s*pru|nippon\s*india\s*mf|parag\s*parikh|mirae\s*asset|motilal\s*oswal|invest(?:ed|ment)?)\b"""
+    )
+
     private val categoryKeywords: List<Pair<String, List<String>>> = listOf(
         "Coffee & Cafes" to listOf("coffee", "cafe", "starbucks", "blue tokai", "chai", "tea", "latte"),
         "Food & Dining" to listOf("swiggy", "zomato", "restaurant", "dinner", "lunch", "breakfast", "pizza", "burger", "burrito", "food", "eat", "biryani", "domino", "kfc", "mcdonald"),
@@ -135,7 +140,10 @@ object TransactionParser {
         val dateMillis = extractExplicitDate(lower) // NULL unless explicitly stated!
 
         val counterparty = extractVoiceCounterparty(raw)
-        val category = inferCategory(lower, direction, kind)
+        val category = inferCategory("$lower ${counterparty.lowercase(Locale.US)}", direction, kind)
+        val finalKind = if (direction == TransactionDirection.OUTFLOW && DefaultCategories.isInvestmentCategory(category)) {
+            TransactionKind.INVESTMENT
+        } else kind
 
         val confidence = when {
             primaryAmount == null -> ParseConfidence.LOW
@@ -149,7 +157,7 @@ object TransactionParser {
             amountMinorUnits = primaryAmount,
             candidateAmountsMinorUnits = amounts,
             direction = direction,
-            kind = kind,
+            kind = finalKind,
             status = status,
             category = category,
             dateMillis = dateMillis,
@@ -187,6 +195,9 @@ object TransactionParser {
             notificationTimestampMillis = notificationTimestampMillis
         )
         val category = inferCategory("$lower ${counterparty.lowercase(Locale.US)}", direction, kind)
+        val finalKind = if (direction == TransactionDirection.OUTFLOW && DefaultCategories.isInvestmentCategory(category)) {
+            TransactionKind.INVESTMENT
+        } else kind
 
         val confidence = when {
             primaryAmount == null -> ParseConfidence.LOW
@@ -206,7 +217,7 @@ object TransactionParser {
             amountMinorUnits = primaryAmount,
             candidateAmountsMinorUnits = txnAmounts,
             direction = direction,
-            kind = kind,
+            kind = finalKind,
             status = status,
             category = category,
             dateMillis = explicitDate,
@@ -316,6 +327,9 @@ object TransactionParser {
         val merchant = extractReceiptMerchant(lines)
         val explicitDate = extractExplicitDate(lower)
         val category = inferCategory("$lower ${merchant.lowercase(Locale.US)}", direction, kind)
+        val finalKind = if (direction == TransactionDirection.OUTFLOW && DefaultCategories.isInvestmentCategory(category)) {
+            TransactionKind.INVESTMENT
+        } else kind
 
         val confidence = when {
             chosenAmount == null -> ParseConfidence.LOW
@@ -330,7 +344,7 @@ object TransactionParser {
             candidateAmountsMinorUnits = allCandidates.take(6),
             amountLabels = labeledAmounts,
             direction = direction,
-            kind = kind,
+            kind = finalKind,
             status = status,
             category = category,
             dateMillis = explicitDate,
@@ -426,6 +440,8 @@ object TransactionParser {
                 TransactionKind.INCOME to TransactionDirection.INFLOW
             hasInflowKeyword && !hasOutflowPhrase ->
                 TransactionKind.INCOME to TransactionDirection.INFLOW
+            investmentRegex.containsMatchIn(lower) ->
+                TransactionKind.INVESTMENT to TransactionDirection.OUTFLOW
             listOf(
                 "sent", "paid", "debited", "spent", "bought", "purchased",
                 "charged", "withdrawn", "deducted", "payment of", "your payment",
@@ -648,6 +664,9 @@ object TransactionParser {
         if (kind == TransactionKind.CASHBACK) return "Cashback"
         if (kind == TransactionKind.REFUND || kind == TransactionKind.REVERSAL) return "Refund"
         if (kind == TransactionKind.SALARY) return "Salary"
+        if (kind == TransactionKind.INVESTMENT ||
+            (direction == TransactionDirection.OUTFLOW && investmentRegex.containsMatchIn(textLower))
+        ) return DefaultCategories.INVESTMENTS_CATEGORY
         for ((category, keywords) in categoryKeywords) {
             if (category == "Cashback" && direction != TransactionDirection.INFLOW) continue
             if (keywords.any { textLower.contains(it) }) return category

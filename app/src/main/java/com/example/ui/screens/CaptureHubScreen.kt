@@ -92,6 +92,8 @@ fun CaptureHubScreen(
     val currency = uiState.preferences.currency.code
     var selectedTab by remember(initialTab) { mutableIntStateOf(initialTab) }
     val voiceState by viewModel.voiceState.collectAsStateWithLifecycle()
+    val gmailSyncState by viewModel.gmailSyncState.collectAsStateWithLifecycle()
+    val startGmailSync = rememberGmailSyncStarter(viewModel)
     val blockedApps by UpiNotificationListenerService.recentBlockedAlertPackages.collectAsStateWithLifecycle()
 
     var voiceTextInput by remember { mutableStateOf("") }
@@ -156,6 +158,7 @@ fun CaptureHubScreen(
                         "Voice",
                         "Scan OCR",
                         "UPI Alerts",
+                        "Gmail",
                         "Inbox (${uiState.draftTransactions.size})"
                     )
                     items(tabs.size) { idx ->
@@ -730,8 +733,22 @@ fun CaptureHubScreen(
                     }
                 }
 
-                // REVIEW INBOX
+                // GMAIL TRANSACTION IMPORT
                 3 -> {
+                    gmailCaptureSection(
+                        uiState = uiState,
+                        syncState = gmailSyncState,
+                        currencyCode = currency,
+                        onStartSync = startGmailSync,
+                        onSelectDaysBack = { viewModel.setGmailSyncDaysBack(it) },
+                        onToggleAutoSyncOnOpen = { viewModel.setGmailAutoSyncOnOpen(it) },
+                        onDisconnect = { viewModel.disconnectGmail() },
+                        onSelectTransaction = onSelectTransaction
+                    )
+                }
+
+                // REVIEW INBOX
+                4 -> {
                     if (uiState.draftTransactions.isEmpty()) {
                         item {
                             Surface(

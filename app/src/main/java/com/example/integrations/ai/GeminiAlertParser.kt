@@ -158,6 +158,7 @@ object GeminiAlertParser {
             3. Ignore "Avl Limit", "Avl Bal", "Outstanding", "Min Due", boilerplate disclaimers like "Cheque deposits in A/C are subject to clearing", and toll-free/SMS BLOCK helpline numbers (1800..., 7308080808).
             4. Dates in Indian SMS like "31/12/26", "01-JAN-27", or "30-Dec-26" use DD/MM/YY -> 2026-12-31 / 2027-01-01 / 2026-12-30.
             5. TRAI DLT Sender IDs (if provided in Source app hint): "-T" = Transactional (banking OTPs & critical alerts), "-S" = Service (txn alerts, balance updates, order updates), "-P" = Promotional (block as PROMO), "-G" = Government (block as NON_FINANCIAL unless real bank payment).
+            6. Investments rule: Outflows to LIC, mutual funds (MF), SIP, ELSS, PPF, NPS, SGB, demat, Zerodha, Groww, Kuvera, Upstox, Angel One, INDmoney, ETMoney, CAMS, KFintech, or AMCs must use direction="OUTFLOW", kind="INVESTMENT", category="Investments".
             """.trimIndent()
         )
     }
@@ -188,19 +189,19 @@ object GeminiAlertParser {
     }
 
     /** Fast gate before waking Gemini on background notifications so non-numeric chat/system noise never uses quota. */
+    private val financialAiCueRegex = Regex(
+        """(?i)(?:₹|\$|€|£|\b(?:rs\.?|inr|usd|eur|gbp|upi|bank|a/c|acct|card|debited|credited|deposited|deposit|paid|spent|received|purchase|payment|neft|rtgs|imps|refund|cashback|otp|mandate|kyc|emi|txn|utr|rrn|ref(?:\s*no\.?)?|avl\.?\s*(?:bal|lmt|limit)|due|block)\b)"""
+    )
+    private val strongScamOrPromoAiCueRegex = Regex(
+        """(?i)\b(?:congratulations|lottery|claim\s+(?:your|now)|won\s+(?:a|rs|₹|inr)|reward\s+link|kyc\s+(?:update|expir|blocked|suspend)|account\s+(?:will\s+be\s+)?(?:blocked|suspended)|pre[- ]?approved|instant\s+loan|free\s+limit\s+increase|scratch\s*card)\b"""
+    )
+
     fun shouldCheckWithAi(text: String): Boolean {
         val trimmed = text.trim()
         if (trimmed.length < 10) return false
         val hasDigit = trimmed.any { it.isDigit() }
-        val lower = trimmed.lowercase(Locale.US)
-        val hasCue = listOf(
-            "rs", "inr", "₹", "$", "€", "£", "upi", "bank", "a/c", "acct", "card",
-            "debited", "credited", "deposited", "deposit", "paid", "spent", "sent", "received", "purchase", "payment",
-            "neft", "rtgs", "imps",
-            "refund", "cashback", "otp", "mandate", "kyc", "won", "lottery", "reward", "claim",
-            "block", "due", "emi", "txn", "utr", "ref"
-        ).any { lower.contains(it) }
-        return hasDigit || hasCue
+        if (strongScamOrPromoAiCueRegex.containsMatchIn(trimmed)) return true
+        return hasDigit && financialAiCueRegex.containsMatchIn(trimmed)
     }
 
     suspend fun analyzeAlert(

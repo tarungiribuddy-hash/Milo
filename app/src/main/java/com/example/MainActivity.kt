@@ -74,6 +74,7 @@ class MainActivity : FragmentActivity() {
     override fun onResume() {
         super.onResume()
         viewModel.refreshUpiListenerStatus()
+        viewModel.autoSyncGmailIfDue()
     }
 
     override fun onStop() {

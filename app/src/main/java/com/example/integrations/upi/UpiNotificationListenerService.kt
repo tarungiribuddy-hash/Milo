@@ -14,6 +14,7 @@ import android.service.notification.NotificationListenerService
 import android.service.notification.StatusBarNotification
 import android.util.Log
 import com.example.AboutMoneyApp
+import com.example.data.local.AppPreferences
 import com.example.domain.model.TransactionSource
 import com.example.domain.parser.DuplicateDetector
 import com.example.domain.parser.TransactionParser
@@ -44,10 +45,35 @@ import java.util.Locale
 class UpiNotificationListenerService : NotificationListenerService() {
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    @Volatile
+    private var cachedPrefs: AppPreferences? = null
+    @Volatile
+    private var cachedDefaultSmsPkg: String? = null
+    @Volatile
+    private var lastDefaultSmsCheckMillis: Long = 0L
+    private var prefsObserverStarted = false
+
+    override fun onListenerConnected() {
+        super.onListenerConnected()
+        val app = application as? AboutMoneyApp ?: return
+        cachedDefaultSmsPkg = getDefaultSmsPackage(this)
+        lastDefaultSmsCheckMillis = System.currentTimeMillis()
+        if (!prefsObserverStarted) {
+            prefsObserverStarted = true
+            scope.launch {
+                app.container.preferencesManager.preferencesFlow.collect { prefs ->
+                    cachedPrefs = prefs
+                }
+            }
+        }
+    }
 
     override fun onNotificationPosted(sbn: StatusBarNotification?) {
         if (sbn == null) return
-        if (sbn.packageName == packageName) return
+        val pkg = sbn.packageName.orEmpty()
+        if (pkg.isBlank() || pkg == packageName) return
+        // Instant synchronous drop for chat/social apps (zero coroutine, DataStore, or IPC wakeup)
+        if (pkg in blockedChatPackages) return
 
         val notification = sbn.notification ?: return
         // Skip ongoing banners & group summary wrappers that duplicate individual alerts
@@ -57,45 +83,68 @@ class UpiNotificationListenerService : NotificationListenerService() {
         val extras = notification.extras ?: return
         val (title, bodyText) = extractTitleAndBody(extras) ?: return
 
-        val pkg = sbn.packageName.orEmpty()
         val app = application as? AboutMoneyApp ?: return
+        val quickPrefs = cachedPrefs
+        val now = System.currentTimeMillis()
+        if (now - lastDefaultSmsCheckMillis > DEFAULT_SMS_CACHE_TTL_MS) {
+            cachedDefaultSmsPkg = getDefaultSmsPackage(this)
+            lastDefaultSmsCheckMillis = now
+        }
+        val defaultSmsPkg = cachedDefaultSmsPkg
+
+        // Fast synchronous pre-filter before launching any coroutine or hitting DataStore/AI
+        val isSmsQuick = isSmsPackage(pkg, defaultSmsPkg, quickPrefs?.customTrustedPackages ?: emptySet())
+        val rawCombined = if (title.isNotBlank() && !bodyText.contains(title, ignoreCase = true)) {
+            "$title — $bodyText"
+        } else {
+            bodyText
+        }
+        val preferredText = if (isSmsQuick && looksLikeFinancialAlert(bodyText)) {
+            bodyText
+        } else {
+            rawCombined
+        }
+        val cleanedText = DuplicateDetector.stripCarrierPrefix(preferredText)
+        val dltHeader = parseDltSenderHeader(title) ?: parseDltSenderHeader(preferredText)
+        if (dltHeader?.category == DltCategory.PROMOTIONAL) return
+
+        val ruleAlertMatch = looksLikeFinancialAlert(cleanedText)
+        if (dltHeader?.category == DltCategory.GOVERNMENT && !ruleAlertMatch) return
+        if (!ruleAlertMatch && isObviousOtpOrMandateNoise(cleanedText)) return
+
+        val aiAllowedQuick = quickPrefs?.aiSmsParserEnabled ?: true
+        val aiEligible = aiAllowedQuick && GeminiAlertParser.shouldCheckWithAi(cleanedText)
+        if (!ruleAlertMatch && !aiEligible) return
+
+        if (quickPrefs != null &&
+            quickPrefs.restrictNotificationsToTrustedApps &&
+            !isTrustedSourcePackage(pkg, defaultSmsPkg, quickPrefs.customTrustedPackages)
+        ) {
+            if (ruleAlertMatch && pkg !in blockedChatPackages) {
+                recordBlockedAlertPackage(pkg)
+            }
+            return
+        }
+
+        val bodyHash = DuplicateDetector.hashText(cleanedText)
+        val notifKey = "$pkg:$bodyHash"
+        if (isRecentlyProcessed(notifKey, sbn.postTime)) return
 
         scope.launch {
-            val prefs = app.container.preferencesManager.preferencesFlow.first()
-            val defaultSmsPkg = getDefaultSmsPackage(this@UpiNotificationListenerService)
-            val isSms = isSmsPackage(pkg, defaultSmsPkg, prefs.customTrustedPackages)
-
-            val rawCombined = if (title.isNotBlank() && !bodyText.contains(title, ignoreCase = true)) {
-                "$title — $bodyText"
-            } else {
-                bodyText
+            val prefs = cachedPrefs ?: app.container.preferencesManager.preferencesFlow.first().also {
+                cachedPrefs = it
             }
-            val preferredText = if (isSms && looksLikeFinancialAlert(bodyText)) {
-                bodyText
-            } else {
-                rawCombined
-            }
-            val cleanedText = DuplicateDetector.stripCarrierPrefix(preferredText)
-            val dltHeader = parseDltSenderHeader(title) ?: parseDltSenderHeader(preferredText)
-            if (dltHeader?.category == DltCategory.PROMOTIONAL) return@launch
-            val ruleAlertMatch = looksLikeFinancialAlert(cleanedText)
-            if (dltHeader?.category == DltCategory.GOVERNMENT && !ruleAlertMatch) return@launch
-            if (!ruleAlertMatch && isObviousOtpOrMandateNoise(cleanedText)) return@launch
-            val aiEligible = prefs.aiSmsParserEnabled && GeminiAlertParser.shouldCheckWithAi(cleanedText)
-            if (!ruleAlertMatch && !aiEligible) return@launch
-
             if (prefs.restrictNotificationsToTrustedApps &&
                 !isTrustedSourcePackage(pkg, defaultSmsPkg, prefs.customTrustedPackages)
             ) {
-                if (ruleAlertMatch && pkg.isNotBlank() && pkg !in blockedChatPackages) {
+                if (ruleAlertMatch && pkg !in blockedChatPackages) {
                     recordBlockedAlertPackage(pkg)
                 }
                 return@launch
             }
-
-            val bodyHash = DuplicateDetector.hashText(cleanedText)
-            val notifKey = "$pkg:$bodyHash"
-            if (isRecentlyProcessed(notifKey, sbn.postTime)) return@launch
+            if (!ruleAlertMatch && !(prefs.aiSmsParserEnabled && GeminiAlertParser.shouldCheckWithAi(cleanedText))) {
+                return@launch
+            }
 
             val appLabel = resolveAppLabel(this@UpiNotificationListenerService, pkg)
             val appDisplay = if (appLabel.isNotBlank() && !appLabel.equals(pkg, ignoreCase = true)) {
@@ -207,6 +256,7 @@ class UpiNotificationListenerService : NotificationListenerService() {
 
     companion object {
         private const val TAG = "UpiNotifListener"
+        private const val DEFAULT_SMS_CACHE_TTL_MS = 60_000L
         private val _recentBlockedAlertPackages = MutableStateFlow<List<String>>(emptyList())
         val recentBlockedAlertPackages: StateFlow<List<String>> = _recentBlockedAlertPackages.asStateFlow()
 

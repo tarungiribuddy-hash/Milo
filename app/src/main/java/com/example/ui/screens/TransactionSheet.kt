@@ -194,7 +194,11 @@ fun TransactionEditorSheet(
             // Semantic kind chips
             val kindChoices = remember(direction) {
                 when (direction) {
-                    TransactionDirection.OUTFLOW -> listOf(TransactionKind.EXPENSE, TransactionKind.PAYMENT)
+                    TransactionDirection.OUTFLOW -> listOf(
+                        TransactionKind.EXPENSE,
+                        TransactionKind.PAYMENT,
+                        TransactionKind.INVESTMENT
+                    )
                     TransactionDirection.INFLOW -> listOf(
                         TransactionKind.INCOME, TransactionKind.SALARY,
                         TransactionKind.CASHBACK, TransactionKind.REFUND, TransactionKind.REVERSAL
@@ -206,7 +210,14 @@ fun TransactionEditorSheet(
                 items(kindChoices) { k ->
                     FilterChip(
                         selected = kind == k,
-                        onClick = { kind = k },
+                        onClick = {
+                            kind = k
+                            if (k == TransactionKind.INVESTMENT) {
+                                category = DefaultCategories.INVESTMENTS_CATEGORY
+                            } else if (direction == TransactionDirection.OUTFLOW && DefaultCategories.isInvestmentCategory(category)) {
+                                category = DefaultCategories.outflowCategories.first()
+                            }
+                        },
                         label = { Text(k.label) }
                     )
                 }
@@ -296,7 +307,16 @@ fun TransactionEditorSheet(
                 items(availableCategories) { cat ->
                     FilterChip(
                         selected = category == cat,
-                        onClick = { category = cat },
+                        onClick = {
+                            category = cat
+                            if (direction == TransactionDirection.OUTFLOW) {
+                                if (DefaultCategories.isInvestmentCategory(cat)) {
+                                    kind = TransactionKind.INVESTMENT
+                                } else if (kind == TransactionKind.INVESTMENT) {
+                                    kind = TransactionKind.EXPENSE
+                                }
+                            }
+                        },
                         label = { Text(cat) }
                     )
                 }

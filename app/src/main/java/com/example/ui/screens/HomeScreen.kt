@@ -28,10 +28,12 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.CallSplit
 import androidx.compose.material.icons.filled.DocumentScanner
+import androidx.compose.material.icons.filled.Email
 import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.Mic
 import androidx.compose.material.icons.filled.NotificationsActive
 import androidx.compose.material.icons.filled.Receipt
+import androidx.compose.material.icons.filled.Savings
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.TrendingDown
 import androidx.compose.material.icons.filled.TrendingUp
@@ -69,7 +71,9 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import com.example.R
 import com.example.data.local.TransactionEntity
+import com.example.domain.model.DefaultCategories
 import com.example.domain.model.TransactionDirection
+import com.example.domain.model.TransactionKind
 import com.example.domain.model.TransactionStatus
 import com.example.domain.money.MoneyUtils
 import com.example.ui.MainUiState
@@ -113,6 +117,7 @@ fun HomeScreen(
     onOpenVoice: () -> Unit,
     onOpenOcr: () -> Unit,
     onOpenUpiAlerts: () -> Unit,
+    onOpenGmail: () -> Unit,
     onOpenReviewInbox: () -> Unit,
     onOpenBudgets: () -> Unit,
     onOpenSplit: () -> Unit,
@@ -204,16 +209,19 @@ fun HomeScreen(
     val dayOfMonthNow = if (isCurrentMonth) todayCal.get(Calendar.DAY_OF_MONTH).coerceAtMost(daysInMonth) else daysInMonth
     val remainingDaysInMonth = (daysInMonth - dayOfMonthNow + 1).coerceAtLeast(1)
 
-    // Daily spending maps for the selected month (excludes failed/refunded/reversed/transfers)
-    val (dailySpendMap, dailySpendByKey) = remember(monthTransactions, daysInMonth) {
+    // Daily expense maps strictly for committed expenses/payments in the active currency (excludes income, intake, transfers, refunds, reversals, cashback, and failed)
+    val (dailySpendMap, dailySpendByKey) = remember(monthTransactions, daysInMonth, currency) {
         val byDay = (1..daysInMonth).associateWith { 0L }.toMutableMap()
         val byKey = mutableMapOf<String, Long>()
         val cal = Calendar.getInstance()
         for (txn in monthTransactions) {
-            if (txn.status == TransactionStatus.FAILED ||
+            if (!txn.currency.equals(currency, ignoreCase = true) ||
+                txn.status == TransactionStatus.FAILED ||
                 txn.status == TransactionStatus.REFUNDED ||
                 txn.status == TransactionStatus.REVERSED ||
-                txn.direction != TransactionDirection.OUTFLOW
+                txn.direction != TransactionDirection.OUTFLOW ||
+                (txn.kind != TransactionKind.EXPENSE && txn.kind != TransactionKind.PAYMENT) ||
+                DefaultCategories.isInvestment(txn.kind, txn.category)
             ) continue
             val dt = txn.transactionDateMillis ?: continue
             cal.timeInMillis = dt
@@ -576,6 +584,9 @@ fun HomeScreen(
                 val dailyList = remember(dailySpendMap) {
                     dailySpendMap.entries.sortedBy { it.key }.map { it.key to it.value }
                 }
+                val totalDailyExpense = remember(dailyList) {
+                    dailyList.sumOf { it.second }
+                }
                 val maxDaySpend = (dailyList.maxOfOrNull { it.second } ?: 0L).coerceAtLeast(1L)
                 val chartMax = maxOf(maxDaySpend, monthBudget?.let { it.limitMinorUnits / daysInMonth } ?: 1L)
                 val dailyTargetLine = monthBudget?.let { it.limitMinorUnits / daysInMonth }
@@ -594,14 +605,14 @@ fun HomeScreen(
                         ) {
                             Text("Daily Expense Tracker", style = MaterialTheme.typography.titleSmall)
                             Text(
-                                text = "Avg ${MoneyUtils.format(summary.netOutflowMinorUnits / dayOfMonthNow.coerceAtLeast(1), currency)}/day",
+                                text = "Avg ${MoneyUtils.format(totalDailyExpense / dayOfMonthNow.coerceAtLeast(1), currency)}/day",
                                 style = MaterialTheme.typography.labelSmall,
                                 color = sem.outflow
                             )
                         }
                         val trackColor = MaterialTheme.colorScheme.surfaceVariant
                         val overColor = sem.outflow
-                        val okColor = sem.inflow
+                        val okColor = sem.outflow.copy(alpha = 0.65f)
                         val guideColor = sem.transfer.copy(alpha = 0.7f)
                         Canvas(
                             modifier = Modifier
@@ -761,6 +772,15 @@ fun HomeScreen(
                                     modifier = Modifier.weight(1f)
                                 )
                             }
+                            if (summary.investmentsMinorUnits > 0L) {
+                                Spacer(Modifier.height(8.dp))
+                                HeroStatPill(
+                                    label = "Invested",
+                                    value = MoneyUtils.format(summary.investmentsMinorUnits, currency),
+                                    icon = Icons.Filled.Savings,
+                                    modifier = Modifier.fillMaxWidth()
+                                )
+                            }
                         }
                     }
                 }
@@ -773,6 +793,7 @@ fun HomeScreen(
                     item { QuickActionChip("Voice", Icons.Filled.Mic, sem.transferContainer, sem.transfer, "qa_voice", onOpenVoice) }
                     item { QuickActionChip("Scan OCR", Icons.Filled.DocumentScanner, sem.cautionContainer, sem.caution, "qa_ocr", onOpenOcr) }
                     item { QuickActionChip("UPI Alert", Icons.Filled.NotificationsActive, sem.inflowContainer, sem.inflow, "qa_upi", onOpenUpiAlerts) }
+                    item { QuickActionChip("Gmail", Icons.Filled.Email, sem.transferContainer, sem.transfer, "qa_gmail", onOpenGmail) }
                     item { QuickActionChip("Split Bill", Icons.Filled.CallSplit, sem.transferContainer, sem.transfer, "qa_split", onOpenSplit) }
                     item { QuickActionChip("Tax Month", Icons.Filled.Receipt, MaterialTheme.colorScheme.surfaceVariant, MaterialTheme.colorScheme.onSurfaceVariant, "qa_tax", onOpenTax) }
                 }
